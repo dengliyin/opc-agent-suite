@@ -1,6 +1,6 @@
 # Script Generation Config
 
-本目录保存 `opc_engine/features/script_generation` 的提示词和本地输入配置。脚本生成的错题本默认从 `$OPC_VAULT_ROOT/wiki/视频/07错题本` 按当前产品匹配同名 `.md`。
+本目录保存 `opc_engine/features/script_generation` 的提示词和本地输入配置。脚本生成的错题本默认从 `$OPC_VAULT_ROOT/wiki/视频/共享知识库/脚本错题本` 按当前产品匹配同名 `.md`。
 
 ## 文件说明
 
