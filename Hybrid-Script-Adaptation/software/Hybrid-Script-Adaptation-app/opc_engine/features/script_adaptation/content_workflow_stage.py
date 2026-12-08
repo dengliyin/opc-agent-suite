@@ -636,6 +636,10 @@ def sanitize_omni_script_text(text):
     return "\n".join(cleaned).strip()
 
 
+def local_product_aliases():
+    return [alias.strip() for alias in os.getenv("OPC_ADAPTATION_PRODUCT_ALIASES", "").split(",") if alias.strip()]
+
+
 def neutralize_omni_product_descriptions(text):
     content = str(text or "")
     content = re.sub(
@@ -665,11 +669,9 @@ def neutralize_omni_product_descriptions(text):
     anchor = "该产品外观只由图1决定；提示词不得描述或推断该产品的品类、颜色、结构、包装、品牌文字、材质、形状和细节。"
     if product_rule not in content and anchor in content:
         content = content.replace(anchor, f"{anchor}\n{product_rule}", 1)
-    content = re.sub(
-        r"(?i)\b(?:Stylo\s*Hair\s*Color|SIMC)\b",
-        "该产品",
-        content,
-    )
+    for alias in local_product_aliases():
+        pattern = r"\s*".join(re.escape(part) for part in alias.split())
+        content = re.sub(rf"\b{pattern}\b", "该产品", content, flags=re.I)
     action_replacements = {
         "向后脑勺方向梳理": "沿发丝方向移动",
         "向后脑勺梳理": "沿发丝方向移动",

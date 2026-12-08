@@ -11,7 +11,7 @@ class ProductCatalogTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "HTC-生发茶-产品信息.md").write_text("# 生发茶\n", encoding="utf-8")
-            (root / "JR01-天然矿石戒指-产品信息.md").write_text("# 戒指\n", encoding="utf-8")
+            (root / "EX06-天然矿石戒指-产品信息.md").write_text("# 戒指\n", encoding="utf-8")
             (root / "_template.md").write_text("# 产品名称\n", encoding="utf-8")
             (root / "说明.md").write_text("说明\n", encoding="utf-8")
 
@@ -21,8 +21,8 @@ class ProductCatalogTest(unittest.TestCase):
         self.assertEqual(
             products,
             [
+                {"code": "EX06", "name": "天然矿石戒指"},
                 {"code": "HTC", "name": "生发茶"},
-                {"code": "JR01", "name": "天然矿石戒指"},
             ],
         )
 

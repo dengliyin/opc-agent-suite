@@ -519,7 +519,7 @@ def test_omni_contract_validator_rejects_missing_ninth_field() -> None:
 
 
 def test_omni_contract_validator_rejects_product_visual_details_in_any_field() -> None:
-    broken = VALID_OMNI.replace("- [细节] 动作清晰稳定", "- [细节] 棕褐色半透明膏体从白色包装瓶流出，SIMC 标签清晰")
+    broken = VALID_OMNI.replace("- [细节] 动作清晰稳定", "- [细节] 棕褐色半透明膏体从白色包装瓶流出，ExampleBrand 标签清晰")
 
     issues = core.validate_omni_markdown(broken)
 
@@ -534,8 +534,8 @@ def test_omni_contract_validator_requires_product_fact_for_usage_structure() -> 
 
 
 def test_omni_contract_validator_requires_placeholders_for_visual_product_identity() -> None:
-    fact_card = 'aliases: ["SIMC泡泡染"]\n| **品牌** | SIMC | 用户提供 |\n| **型号-SKU** | SIMC04 | 用户提供 |'
-    broken = VALID_OMNI.replace("展示[产品]", "展示SIMC泡泡染产品")
+    fact_card = 'aliases: ["ExampleBrand泡泡染"]\n| **品牌** | ExampleBrand | 用户提供 |\n| **型号-SKU** | ExampleBrand04 | 用户提供 |'
+    broken = VALID_OMNI.replace("展示[产品]", "展示ExampleBrand泡泡染产品")
 
     issues = core.validate_omni_markdown(broken, fact_card)
 
@@ -544,8 +544,8 @@ def test_omni_contract_validator_requires_placeholders_for_visual_product_identi
 
 
 def test_omni_contract_validator_allows_product_identity_in_spoken_copy() -> None:
-    fact_card = 'aliases: ["SIMC泡泡染"]\n| **品牌** | SIMC | 用户提供 |'
-    with_brand_audio = VALID_OMNI.replace("No more waiting.", "SIMC memang mudah digunakan.")
+    fact_card = 'aliases: ["ExampleBrand泡泡染"]\n| **品牌** | ExampleBrand | 用户提供 |'
+    with_brand_audio = VALID_OMNI.replace("No more waiting.", "ExampleBrand memang mudah digunakan.")
 
     assert core.validate_omni_markdown(with_brand_audio, fact_card) == []
 

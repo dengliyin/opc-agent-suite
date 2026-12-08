@@ -29,7 +29,7 @@ from opc_engine.features.script_adaptation.script_adaptation_agent_web import (
 )
 
 config = ScriptAdaptationAgent().load_stage_config("adapt")
-print(adaptation_output_stem(config, "7570561984886852882_GlowRoot_Herbal_Hair_Color_Shampoo.md", "veo"))
+print(adaptation_output_stem(config, "1000000000000000002_Example_Product.md", "veo"))
 
 multi_character_markdown = """# Segment 1：00:00.000 - 00:05.000
 ## A. 人物造型参考板提示词

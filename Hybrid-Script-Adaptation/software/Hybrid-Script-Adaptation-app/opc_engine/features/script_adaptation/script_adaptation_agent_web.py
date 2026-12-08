@@ -608,8 +608,7 @@ def segmented_markdown_output_validation_text(
         "产品内容物",
         "产品使用部位",
         "产品操作部位",
-        "Stylo Hair Color",
-        "SIMC",
+        *workflow.local_product_aliases(),
     ]
     leaked_product_tokens = [token for token in product_detail_tokens if token in content]
     if leaked_product_tokens:

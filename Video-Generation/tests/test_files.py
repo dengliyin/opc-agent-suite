@@ -60,25 +60,25 @@ def settings_for(tmp_path: Path) -> Settings:
 
 def test_reference_matching_and_output_names(tmp_path: Path) -> None:
     settings = settings_for(tmp_path)
-    product_dir = settings.script_root / "SIMC染发棒"
+    product_dir = settings.script_root / "ExampleBrand染发棒"
     product_dir.mkdir(parents=True)
     settings.reference_root.mkdir(parents=True)
-    reference = settings.reference_root / "SIMC染发棒.png"
+    reference = settings.reference_root / "ExampleBrand染发棒.png"
     reference.write_bytes(b"png")
     md_path = product_dir / "demo.md"
 
-    assert find_product_reference(settings.reference_root, "SIMC染发棒") == reference
+    assert find_product_reference(settings.reference_root, "ExampleBrand染发棒") == reference
     assert character_image_path(md_path, 2).name == "demo-片段2-人物图.png"
     assert storyboard_image_path(md_path, 2).name == "demo-片段2-故事版.png"
-    assert video_output_path(settings, "SIMC染发棒", md_path, 2).name == "demo-片段2-omni.mp4"
+    assert video_output_path(settings, "ExampleBrand染发棒", md_path, 2).name == "demo-片段2-omni.mp4"
     grok_settings = Settings(**{**settings.__dict__, "provider": "grok", "provider_label": "Grok", "api_base_path": "/grok/api"})
     assert character_image_path(md_path, 2, grok_settings.artifact_prefix).name == "demo-片段2-人物图.png"
     assert storyboard_image_path(md_path, 2, grok_settings.artifact_prefix).name == "demo-片段2-故事版.png"
-    assert video_output_path(grok_settings, "SIMC染发棒", md_path, 2).name == "demo-片段2-grok.mp4"
+    assert video_output_path(grok_settings, "ExampleBrand染发棒", md_path, 2).name == "demo-片段2-grok.mp4"
 
 
 def test_script_country_code_requires_product_followed_by_valid_code() -> None:
-    product = "SIMC04-SIMC泡泡染"
+    product = "ExampleBrand04-ExampleBrand泡泡染"
 
     assert script_country_code(product, f"omni-复刻-{product}-US-creator-123.md") == "US"
     assert script_country_code(product, f"omni-裂变-{product}-MY-creator-456.md") == "MY"

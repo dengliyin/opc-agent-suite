@@ -108,7 +108,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(script_dir, Path("/hybrid/scripts"))
 
     def test_long_video_names_use_short_queue_and_output_names(self):
-        video_id = "7666010963795102989"
+        video_id = "1000000000000000006"
         name = f"digimon634-{video_id}-" + "very_long_title_" * 20 + ".mp4"
         item = {"path": name, "video_id": video_id}
 

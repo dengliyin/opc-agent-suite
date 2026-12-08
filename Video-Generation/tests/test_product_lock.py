@@ -18,7 +18,7 @@ def test_character_prompt_uses_product_as_first_reference_without_forcing_it_on_
 
 
 def test_storyboard_prompt_locks_product_to_images_without_hardcoded_visuals() -> None:
-    prompt = build_storyboard_product_lock_prompt("SIMC染发棒", "8K分辨率 原提示词", "4096x3072")
+    prompt = build_storyboard_product_lock_prompt("ExampleBrand染发棒", "8K分辨率 原提示词", "4096x3072")
 
     assert "产品外观只能来自输入的产品参考图像" in prompt
     assert "不要把产品参考图先转写成文字描述后再重新设计产品" in prompt
@@ -35,14 +35,14 @@ def test_storyboard_product_lock_metadata_marks_current_output(tmp_path: Path) -
     reference = tmp_path / "product.png"
     reference.write_bytes(b"ref")
 
-    assert has_current_storyboard_product_lock(storyboard, "SIMC染发棒") is False
+    assert has_current_storyboard_product_lock(storyboard, "ExampleBrand染发棒") is False
 
-    write_storyboard_product_lock_meta(storyboard, "SIMC染发棒", reference, 1)
+    write_storyboard_product_lock_meta(storyboard, "ExampleBrand染发棒", reference, 1)
 
-    assert has_current_storyboard_product_lock(storyboard, "SIMC染发棒") is True
+    assert has_current_storyboard_product_lock(storyboard, "ExampleBrand染发棒") is True
     assert has_current_storyboard_product_lock(storyboard, "Other") is False
-    assert has_current_storyboard_product_lock(storyboard, "SIMC染发棒", reference) is True
-    assert has_current_storyboard_product_lock(storyboard, "SIMC染发棒", tmp_path / "other.png") is False
+    assert has_current_storyboard_product_lock(storyboard, "ExampleBrand染发棒", reference) is True
+    assert has_current_storyboard_product_lock(storyboard, "ExampleBrand染发棒", tmp_path / "other.png") is False
 
 
 def test_storyboard_product_lock_detects_reference_content_change_at_same_path(tmp_path: Path) -> None:
@@ -50,10 +50,10 @@ def test_storyboard_product_lock_detects_reference_content_change_at_same_path(t
     storyboard.write_bytes(b"png")
     reference = tmp_path / "product.png"
     reference.write_bytes(b"original-reference")
-    write_storyboard_product_lock_meta(storyboard, "SIMC泡泡染", reference, 1)
+    write_storyboard_product_lock_meta(storyboard, "ExampleBrand泡泡染", reference, 1)
 
-    assert has_current_storyboard_product_lock(storyboard, "SIMC泡泡染", reference) is True
+    assert has_current_storyboard_product_lock(storyboard, "ExampleBrand泡泡染", reference) is True
 
     reference.write_bytes(b"updated-product-reference")
 
-    assert has_current_storyboard_product_lock(storyboard, "SIMC泡泡染", reference) is False
+    assert has_current_storyboard_product_lock(storyboard, "ExampleBrand泡泡染", reference) is False

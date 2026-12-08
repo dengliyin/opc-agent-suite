@@ -3,6 +3,7 @@ set -euo pipefail
 
 AGENT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$AGENT_ROOT"
+export PYTHONPATH="$(dirname "$AGENT_ROOT")${PYTHONPATH:+:$PYTHONPATH}"
 
 python3 -m py_compile product_script_rewrite/core.py product_script_rewrite/web.py
 
@@ -16,7 +17,6 @@ from product_script_rewrite.core import (
     build_prompt,
     cross_shot_continuity_issues,
     list_products,
-    load_config,
     matching_rewrite_outputs,
     normalize_source_markdown,
     product_marker_matches,
@@ -27,54 +27,19 @@ from product_script_rewrite.core import (
     validate_rewrite,
 )
 
-config = load_config()
-products = list_products(config)
-assert products, "未扫描到产品"
-assert any(item["name"] == "TR02-TROIL纯素藻油Omega-3" for item in products)
+prompt_path = Path("agent_config/product_script_rewrite_prompt.md").resolve()
+source = "MX-example_creator-1000000000000000003-_ejemplo.md"
+expected = "MX-example_creator（原EX02-示例产品旧简称）-1000000000000000003-_ejemplo.md"
+assert rewritten_filename(source, "EX02-示例产品旧简称") == expected
 
-source = "MX-amella_brenda-7643094355414158610-_Comprando_desde_aquí.md"
-expected = "MX-amella_brenda（原TR02-TROIL纯素藻油Omega-3）-7643094355414158610-_Comprando_desde_aquí.md"
-assert rewritten_filename(source, "TR02-TROIL纯素藻油Omega-3") == expected
-
-marked = "MX-amella_brenda（原omega-3）-7643094355414158610-_Comprando_desde_aquí.md"
-replacement = "MX-amella_brenda（原TR05-TROIL生发精华）-7643094355414158610-_Comprando_desde_aquí.md"
-assert rewritten_filename(marked, "TR05-TROIL生发精华") == replacement
+marked = "MX-example_creator（原旧简称）-1000000000000000003-_ejemplo.md"
+replacement = "MX-example_creator（原EX05-示例产品）-1000000000000000003-_ejemplo.md"
+assert rewritten_filename(marked, "EX05-示例产品") == replacement
 assert rewrite_source_identity(source) == rewrite_source_identity(marked)
 assert rewrite_source_identity(source) == rewrite_source_identity(unicodedata.normalize("NFD", marked))
-assert rewrite_origin_product(marked) == 'omega-3'
-assert product_marker_matches('TR02-TROIL纯素藻油Omega-3', 'omega-3')
-assert not product_marker_matches('TR03-TROIL维生素D3K2', 'omega-3')
-sample = next(
-    path
-    for path in Path(config['hot_scripts_root']).joinpath('TR02-TROIL纯素藻油Omega-3').glob('*.md')
-    if '7643094355414158610' in path.name
-)
-prompt = build_prompt(config, sample, 'TR05-TROIL生发精华')
-assert '{{SOURCE_SCRIPT}}' not in prompt
-assert '{{SOURCE_STRUCTURE}}' not in prompt
-assert '{{SHOT_AUDIO_BUDGETS}}' not in prompt
-assert '{{SHOT_DISTRIBUTION_RULE}}' not in prompt
-assert '{{VALIDATION_FEEDBACK}}' not in prompt
-assert 'TR02-TROIL纯素藻油Omega-3' in prompt
-assert '### 镜头 1 (00:00.000 - 00:02.100)' in prompt
-assert '- **[主体]**' in prompt
-assert '剧情保留是最高优先级' in prompt
-assert '仅保留抽象的“钩子—证明—CTA”不算保留剧情' in prompt
-assert '主体、场景和核心动作默认不得更换' in prompt
-assert '至少两个不同镜头' in prompt
-assert '不得只展示包装而完全省略' in prompt
-assert '最终输出门槛（读完来源脚本后立即执行）' in prompt
-
-budget_sample = next(
-    path
-    for path in Path(config['hot_scripts_root']).joinpath('TR02-TROIL纯素藻油Omega-3').glob('*.md')
-    if '7644016077759859986' in path.name
-)
-budget_prompt = build_prompt(config, budget_sample, 'TR05-TROIL生发精华')
-assert '镜头 1：7.5 秒；实际生成最多 26 个拉丁语系词，校验硬上限 30 个词；来源口播 29 个词' in budget_prompt
-assert '镜头 2：10.5 秒；实际生成最多 36 个拉丁语系词，校验硬上限 42 个词；来源口播 35 个词' in budget_prompt
-assert '本脚本只有 2 个镜头，因此两个镜头都必须各自包含至少 1 个不同的' in budget_prompt
-assert 'antes de que lo corrijan' in budget_prompt
+assert rewrite_origin_product(marked) == '旧简称'
+assert product_marker_matches('EX02-示例产品旧简称', '旧简称')
+assert not product_marker_matches('EX03-其他示例产品', '旧简称')
 
 structure_source = """### 镜头 1 (00:00.000 - 00:02.000)
 * **[主体]** 来源产品
@@ -144,8 +109,34 @@ with TemporaryDirectory() as directory:
     temp_config = {
         'hot_scripts_root': scripts_root.as_posix(),
         'product_info_root': info_root.as_posix(),
-        'rewrite_prompt_path': config['rewrite_prompt_path'],
+        'rewrite_prompt_path': prompt_path.as_posix(),
     }
+    assert {item["name"] for item in list_products(temp_config)} == {source_product, "B产品", "C产品"}
+
+    prompt = build_prompt(temp_config, source_file, 'B产品')
+    for token in ('SOURCE_SCRIPT', 'SOURCE_STRUCTURE', 'SHOT_AUDIO_BUDGETS', 'SHOT_DISTRIBUTION_RULE', 'VALIDATION_FEEDBACK'):
+        assert '{{' + token + '}}' not in prompt
+    assert source_product in prompt
+    assert '### 镜头 1 (00:00.000 - 00:02.000)' in prompt
+    assert '- **[主体]**' in prompt
+    assert '剧情保留是最高优先级' in prompt
+    assert '仅保留抽象的“钩子—证明—CTA”不算保留剧情' in prompt
+    assert '主体、场景和核心动作默认不得更换' in prompt
+    assert '至少两个不同镜头' in prompt
+    assert '若强行展示会破坏人物关系' in prompt
+    assert '最终输出门槛（读完来源脚本后立即执行）' in prompt
+
+    sample_audio = 'uno dos tres cuatro cinco seis siete ocho nueve diez'
+    budget_source = (
+        '### 镜头 1 (00:00.000 - 00:07.500)\n- **[音频文案]** ' + sample_audio
+        + '\n### 镜头 2 (00:07.500 - 00:18.000)\n- **[音频文案]** ' + sample_audio
+    )
+    budget_prompt = build_prompt(temp_config, source_file, 'B产品', source_text=budget_source)
+    assert '镜头 1：7.5 秒；实际生成最多 26 个拉丁语系词，校验硬上限 30 个词；来源口播 10 个词' in budget_prompt
+    assert '镜头 2：10.5 秒；实际生成最多 36 个拉丁语系词，校验硬上限 42 个词；来源口播 10 个词' in budget_prompt
+    assert '本脚本只有 2 个镜头，因此两个镜头都必须各自包含至少 1 个不同的' in budget_prompt
+    assert sample_audio in budget_prompt
+
     assert len(matching_rewrite_outputs(temp_config, source_file, 'B产品')) == 2
     assert matching_rewrite_outputs(temp_config, other_source_file, 'B产品') == []
 
@@ -215,5 +206,5 @@ copy_source = structure_source + """---
 """
 copy_insufficient = copy_source.replace('原文三', '只改这一句')
 assert any('产品改写不足' in issue for issue in validate_rewrite(copy_source, copy_insufficient))
-print(f"validation: ok ({len(products)} products)")
+print("validation: ok (synthetic fixtures)")
 PY

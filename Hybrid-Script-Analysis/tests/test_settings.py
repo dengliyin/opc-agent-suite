@@ -95,7 +95,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(script_dir, Path("/global/scripts"))
 
     def test_long_video_names_use_short_queue_and_output_names(self):
-        video_id = "7666010963795102989"
+        video_id = "1000000000000000006"
         name = f"digimon634-{video_id}-" + "very_long_title_" * 20 + ".mp4"
         item = {"path": name, "video_id": video_id}
 
@@ -114,12 +114,12 @@ class SettingsTests(unittest.TestCase):
             cta_dir = video_dir / "混剪-CTA" / "产品A"
             hook_dir.mkdir(parents=True)
             cta_dir.mkdir(parents=True)
-            video_name = "creator-7569257172798803221-demo.mp4"
+            video_name = "creator-1000000000000000001-demo.mp4"
             (hook_dir / video_name).write_bytes(b"hook")
             (cta_dir / video_name).write_bytes(b"cta")
             existing_dir = script_dir / "混剪-钩子" / "产品A"
             existing_dir.mkdir(parents=True)
-            (existing_dir / "MY-creator-7569257172798803221-demo.md").write_text("# done", encoding="utf-8")
+            (existing_dir / "MY-creator-1000000000000000001-demo.md").write_text("# done", encoding="utf-8")
 
             scan = self.web_app.scan_teardown_queue(video_dir, script_dir)
 
