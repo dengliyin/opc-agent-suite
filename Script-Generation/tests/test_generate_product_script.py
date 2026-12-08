@@ -189,7 +189,7 @@ class GenerateProductScriptTests(unittest.TestCase):
             reference_path.write_text(reference, encoding="utf-8")
             config = {
                 "script_reference_script_path": str(reference_path),
-                "script_product_document_path": str(root / "SIMC01-SIMC染发棒-产品信息.md"),
+                "script_product_document_path": str(root / "ExampleBrand01-ExampleBrand染发棒-产品信息.md"),
             }
             raw_response = {
                 "final_stage": "mutation_rewrite",
@@ -237,7 +237,7 @@ class GenerateProductScriptTests(unittest.TestCase):
             reference_path.write_text(reference, encoding="utf-8")
             config = {
                 "script_reference_script_path": str(reference_path),
-                "script_product_document_path": str(root / "SIMC01-SIMC染发棒-产品信息.md"),
+                "script_product_document_path": str(root / "ExampleBrand01-ExampleBrand染发棒-产品信息.md"),
             }
             with patch.object(
                 generate_product_script,
@@ -332,7 +332,7 @@ class GenerateProductScriptTests(unittest.TestCase):
             reference_path.write_text(reference, encoding="utf-8")
             config = {
                 "script_reference_script_path": str(reference_path),
-                "script_product_document_path": str(root / "DRN-E99Pro无人机-产品信息.md"),
+                "script_product_document_path": str(root / "EX01-示例无人机-产品信息.md"),
             }
 
             with self.assertRaisesRegex(RuntimeError, "真实口播仍超过镜头时长"):
@@ -509,7 +509,7 @@ class GenerateProductScriptTests(unittest.TestCase):
             reference_path.write_text(reference, encoding="utf-8")
             config = {
                 "script_reference_script_path": str(reference_path),
-                "script_product_document_path": str(root / "DRN-E99Pro无人机-产品信息.md"),
+                "script_product_document_path": str(root / "EX01-示例无人机-产品信息.md"),
             }
 
             output_paths, _raw_paths = generate_product_script.write_script_outputs(
@@ -600,7 +600,7 @@ class GenerateProductScriptTests(unittest.TestCase):
             reference_path.write_text(reference, encoding="utf-8")
             config = {
                 "script_reference_script_path": str(reference_path),
-                "script_product_document_path": str(root / "TR05-TROIL生发精华-产品信息.md"),
+                "script_product_document_path": str(root / "EX05-示例产品-产品信息.md"),
             }
 
             with self.assertRaisesRegex(RuntimeError, "主体类型校验失败"):
@@ -744,7 +744,7 @@ class GenerateProductScriptTests(unittest.TestCase):
             reference_path.write_text(reference, encoding="utf-8")
             config = {
                 "script_reference_script_path": str(reference_path),
-                "script_product_document_path": str(root / "SIMC01-SIMC染发棒-产品信息.md"),
+                "script_product_document_path": str(root / "ExampleBrand01-ExampleBrand染发棒-产品信息.md"),
             }
 
             first_paths, first_raw_paths = generate_product_script.write_script_outputs(
@@ -847,9 +847,9 @@ class GenerateProductScriptTests(unittest.TestCase):
 
     def test_main_creates_explicit_product_output_dir_without_saved_project(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            output_dir = Path(temp_dir) / "JR01-天然矿石戒指"
+            output_dir = Path(temp_dir) / "EX06-天然矿石戒指"
             args = argparse.Namespace(
-                product_doc=str(Path(temp_dir) / "JR01-天然矿石戒指-产品信息.md"),
+                product_doc=str(Path(temp_dir) / "EX06-天然矿石戒指-产品信息.md"),
                 output_dir=str(output_dir),
                 dry_run=False,
             )

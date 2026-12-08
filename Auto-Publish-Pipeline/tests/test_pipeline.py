@@ -91,10 +91,10 @@ class PipelineDomainTests(unittest.TestCase):
             build_task_spec(payload, self.catalog, self.mapping)
 
     def test_infers_country_after_hyphenated_product_name(self):
-        path = Path("复刻-DRN-E99Pro无人机-IE-author-1234567890123456789.md")
+        path = Path("复刻-EX01-示例无人机-IE-author-1234567890123456789.md")
 
         self.assertEqual(infer_script_country(path), "IE")
-        self.assertEqual(infer_product_name(path), "DRN-E99Pro无人机")
+        self.assertEqual(infer_product_name(path), "EX01-示例无人机")
 
     def test_existing_finished_video_is_used_before_new_generation_budget(self):
         payload = self.payload()

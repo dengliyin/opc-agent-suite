@@ -152,7 +152,7 @@ class GenerateProductScriptTests(unittest.TestCase):
             reference_path.write_text(reference, encoding="utf-8")
             config = {
                 "script_reference_script_path": str(reference_path),
-                "script_product_document_path": str(root / "SIMC01-SIMC染发棒-产品信息.md"),
+                "script_product_document_path": str(root / "ExampleBrand01-ExampleBrand染发棒-产品信息.md"),
             }
             raw_response = {
                 "final_stage": "mutation_rewrite",
@@ -200,7 +200,7 @@ class GenerateProductScriptTests(unittest.TestCase):
             reference_path.write_text(reference, encoding="utf-8")
             config = {
                 "script_reference_script_path": str(reference_path),
-                "script_product_document_path": str(root / "SIMC01-SIMC染发棒-产品信息.md"),
+                "script_product_document_path": str(root / "ExampleBrand01-ExampleBrand染发棒-产品信息.md"),
             }
             with patch.object(
                 generate_product_script,
@@ -227,7 +227,7 @@ class GenerateProductScriptTests(unittest.TestCase):
             reference_path.write_text(reference, encoding="utf-8")
             config = {
                 "script_reference_script_path": str(reference_path),
-                "script_product_document_path": str(root / "SIMC01-SIMC染发棒-产品信息.md"),
+                "script_product_document_path": str(root / "ExampleBrand01-ExampleBrand染发棒-产品信息.md"),
             }
 
             first_paths, first_raw_paths = generate_product_script.write_script_outputs(
@@ -343,9 +343,9 @@ class GenerateProductScriptTests(unittest.TestCase):
 
     def test_main_creates_explicit_product_output_dir_without_saved_project(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            output_dir = Path(temp_dir) / "JR01-天然矿石戒指"
+            output_dir = Path(temp_dir) / "EX06-天然矿石戒指"
             args = argparse.Namespace(
-                product_doc=str(Path(temp_dir) / "JR01-天然矿石戒指-产品信息.md"),
+                product_doc=str(Path(temp_dir) / "EX06-天然矿石戒指-产品信息.md"),
                 output_dir=str(output_dir),
                 dry_run=False,
             )

@@ -55,7 +55,7 @@ class FinishedVideoScanTest(unittest.TestCase):
     def test_new_layout_uses_modified_date_and_hides_legacy_duplicate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            product = "TR05-TROIL生发精华"
+            product = "EX05-示例产品"
             filename = f"omni-裂变-{product}-TH_008.mp4"
             new_path = root / product / filename
             legacy_path = root / "omni" / "2026-07-13" / product / filename
@@ -92,7 +92,7 @@ class FinishedVideoScanTest(unittest.TestCase):
     def test_old_path_resolves_to_new_layout(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            product = "TR05-TROIL生发精华"
+            product = "EX05-示例产品"
             filename = "demo.mp4"
             old_path = root / "omni" / "2026-07-13" / product / filename
             new_path = root / product / filename
@@ -170,7 +170,7 @@ class FinishedVideoScanTest(unittest.TestCase):
     def test_legacy_layout_keeps_path_date_when_no_new_copy_exists(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            product = "TR05-TROIL生发精华"
+            product = "EX05-示例产品"
             path = root / "omni" / "2026-07-13" / product / "legacy.mp4"
             path.parent.mkdir(parents=True)
             path.write_bytes(b"legacy")

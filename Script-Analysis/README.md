@@ -124,7 +124,7 @@ cp config/paths.example.json config/paths.local.json
 例如：
 
 ```text
-MY-mamaizzshop-7569257172798803221-#vividhaircolor #vividhair.md
+MY-example_creator-1000000000000000001-#exampletag #sampletag.md
 ```
 
 ## 安全

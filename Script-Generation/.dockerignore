@@ -5,4 +5,15 @@ __pycache__/
 runtime/
 kesai_app.log
 app_config.json
+fastmoss_config.json
+**/.env
+**/.env.*
+**/*.local.json
+**/*.pem
+**/*.key
+opc_engine/features/script_generation/config/inputs.json
+opc_engine/features/script_generation/config/model_settings.json
+opc_engine/features/script_generation/config/imported_inputs/
+workflow_configs/**/config/inputs.json
+knowledge_base/*.local.*
 projects/

@@ -11,7 +11,7 @@ YYYYMMDD_当天三位序号_原脚本文件名stem_模型名
 Example:
 
 ```text
-20260525_003_7570561984886852882_GlowRoot_Herbal_Hair_Color_Shampoo_veo
+20260525_003_1000000000000000002_Example_Product_veo
 ```
 
 The run directory under `projects/<product>/hot_sources/` should use the same base name. The copied input script and all adaptation outputs should also use the same base name.
@@ -77,5 +77,5 @@ Column values:
 - `图片模式`: `2`
 - `首帧图片`: empty
 - `尾帧图片`: empty
-- `参考图`: longest digit sequence found in the input/output stem, such as `7570561984886852882`.
+- `参考图`: longest digit sequence found in the input/output stem, such as `1000000000000000002`.
 - `次数`: `1`

@@ -42,7 +42,7 @@ class ConfigTests(unittest.TestCase):
             self.assertTrue(core.browser_headless(show_browser=False))
 
     def test_video_filename_is_bounded_and_keeps_video_id(self) -> None:
-        video_id = "7666010963795102989"
+        video_id = "1000000000000000006"
         stem = core.video_filename_stem("digimon634", video_id, "Mini drone " + "very high end " * 30)
 
         self.assertLessEqual(len(stem), core.VIDEO_FILENAME_STEM_MAX)
