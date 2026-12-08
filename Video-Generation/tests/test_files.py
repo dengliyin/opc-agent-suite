@@ -362,10 +362,10 @@ def test_delete_hybrid_archive_removes_adaptation_and_retires_hybrid_source(tmp_
 
 def test_scan_scripts_matches_reference_with_code_prefix(tmp_path: Path) -> None:
     settings = settings_for(tmp_path)
-    product_dir = settings.script_root / "海蓝之谜精粹水"
+    product_dir = settings.script_root / "示例护肤水"
     product_dir.mkdir(parents=True)
     settings.reference_root.mkdir(parents=True)
-    (settings.reference_root / "LM01-海蓝之谜精粹水.jpg").write_bytes(b"jpg")
+    (settings.reference_root / "DM02-示例护肤水.jpg").write_bytes(b"jpg")
     (product_dir / "script.md").write_text(
         "# Segment 1：00:00 - 00:01\n"
         "## A. 人物造型参考板提示词\n"
@@ -378,7 +378,7 @@ def test_scan_scripts_matches_reference_with_code_prefix(tmp_path: Path) -> None
     scripts = scan_scripts(settings)
 
     assert len(scripts) == 1
-    assert scripts[0].reference_image == settings.reference_root / "LM01-海蓝之谜精粹水.jpg"
+    assert scripts[0].reference_image == settings.reference_root / "DM02-示例护肤水.jpg"
 
 
 def test_scan_archived_scripts_requires_date_product_script_layout(tmp_path: Path) -> None:
