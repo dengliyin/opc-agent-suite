@@ -21,6 +21,8 @@
     "script_adaptation_output_roots": {
       "veo": "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/veo",
       "omni": "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/omni",
+      "seedance": "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/seedance",
+      "minimax": "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/minimax",
       "grok": "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/grok"
     }
   },
@@ -30,6 +32,8 @@
     "script_adaptation_prompt_paths": {
       "veo": "veo_script_adaptation_prompt.md",
       "omni": "omni_script_adaptation_prompt.md",
+      "seedance": "seedance_script_adaptation_prompt.md",
+      "minimax": "minimax_script_adaptation_prompt.md",
       "grok": "grok_script_adaptation_prompt.md"
     }
   }

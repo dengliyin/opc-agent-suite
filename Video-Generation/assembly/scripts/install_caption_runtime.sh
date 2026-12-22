@@ -7,8 +7,7 @@ PYTHON_BIN="${PYTHON_BIN:-${APP_ROOT}/.venv/bin/python}"
 MODEL_KEY="${VIDEO_ASSEMBLY_WHISPER_MODEL:-medium}"
 
 if [ ! -x "$PYTHON_BIN" ]; then
-  echo "找不到应用 Python：$PYTHON_BIN" >&2
-  exit 1
+  PYTHON_BIN="$(command -v python3)"
 fi
 
 case "$MODEL_KEY" in
@@ -18,6 +17,12 @@ case "$MODEL_KEY" in
     exit 1
     ;;
 esac
+
+if [ "$(uname -s)" != "Darwin" ]; then
+  "$PYTHON_BIN" -m pip install --disable-pip-version-check -r "$ROOT_DIR/requirements.lock.txt"
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/prepare_caption_model.py"
+  exit 0
+fi
 
 RUNTIME_BIN="$ROOT_DIR/runtime/bin"
 export UV_CACHE_DIR="$ROOT_DIR/runtime/cache/uv"

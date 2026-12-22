@@ -13,10 +13,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from opc_shared.global_ai import runtime_override_active, set_runtime_overrides
+from opc_shared.script_provenance import adaptation_freshness, file_fingerprint
 from opc_shared.ui_theme import THEME_PATH
-from opc_shared.vault_snapshot import cached_or_empty, incremental_records, load_snapshot, refresh_snapshot
+from opc_shared.vault_snapshot import cached_or_empty, incremental_records, load_snapshot, refresh_snapshot, save_snapshot
 
-from .config import ENV_PATH, SETTINGS_PATH, Settings, load_hybrid_omni_settings, load_settings, mask_secrets, update_env_values
+from .character_boards import character_board_assets
+from .config import ENV_PATH, SETTINGS_PATH, Settings, load_hybrid_omni_settings, load_hybrid_settings, load_minimax_settings, load_seedance_settings, load_settings, mask_secrets, update_env_values
 from .exporter import (
     delete_archived_scripts,
     deliver_hybrid_scripts,
@@ -31,6 +33,8 @@ from .files import (
     load_script_candidate,
     read_export_marker,
     scan_scripts,
+    script_source_video_id,
+    script_freshness_signature,
     script_to_dict,
     storyboard_image_path,
     summarize_catalog,
@@ -45,11 +49,17 @@ from assembly.router import router as assembly_router
 omni_settings = load_settings("omni")
 grok_settings = load_settings("grok")
 hybrid_omni_settings = load_hybrid_omni_settings()
+seedance_settings = load_seedance_settings()
+minimax_settings = load_minimax_settings()
+additional_hybrid_settings = {f"hybrid_{provider}": load_hybrid_settings(provider) for provider in ("grok", "seedance", "minimax")}
 settings = omni_settings
 job_managers = {
     "omni": JobManager(omni_settings),
     "grok": JobManager(grok_settings),
     "hybrid_omni": JobManager(hybrid_omni_settings),
+    "seedance": JobManager(seedance_settings),
+    "minimax": JobManager(minimax_settings),
+    **{key: JobManager(current) for key, current in additional_hybrid_settings.items()},
 }
 job_manager = job_managers["omni"]
 static_dir = Path(__file__).resolve().parent.parent / "static"
@@ -90,9 +100,13 @@ SCRIPT_CONCURRENCY_CHOICES = [1, 2, 3, 5, 8, 12, 16, 20]
 OPTIONAL_API_PAYLOAD_KEYS = {
     "otu_api_key",
     "grok_api_key",
+    "seedance_image_api_key",
+    "seedance_video_api_key",
+    "minimax_image_api_key",
+    "minimax_video_api_key",
     *[
         f"{provider}_{field}"
-        for provider in ("omni", "grok")
+        for provider in ("omni", "grok", "seedance", "minimax")
         for field in (
             "character_image_size",
             "character_image_aspect_ratio",
@@ -122,6 +136,7 @@ class RunRequest(BaseModel):
     script_paths: Optional[List[str]] = None
     script_concurrency: Optional[int] = Field(None, ge=1, le=20)
     reference_images: Optional[Dict[str, str]] = None
+    source_reference_segments: Optional[Dict[str, List[int]]] = None
 
 
 class CancelRequest(BaseModel):
@@ -154,10 +169,16 @@ class PathSettingsRequest(BaseModel):
     script_root: str = Field(..., min_length=1)
     grok_script_root: str = Field(..., min_length=1)
     hybrid_omni_script_root: str = Field(..., min_length=1)
+    seedance_script_root: str = Field(..., min_length=1)
+    seedance_segment_reference_root: str = Field(..., min_length=1)
+    minimax_script_root: str = Field(..., min_length=1)
+    minimax_segment_reference_root: str = Field(..., min_length=1)
     reference_root: str = Field(..., min_length=1)
     video_output_root: str = Field(..., min_length=1)
     grok_video_output_root: str = Field(..., min_length=1)
     hybrid_omni_video_output_root: str = Field(..., min_length=1)
+    seedance_video_output_root: str = Field(..., min_length=1)
+    minimax_video_output_root: str = Field(..., min_length=1)
 
 
 class DirectoryCreateRequest(BaseModel):
@@ -225,7 +246,19 @@ def grok_page() -> FileResponse:
 @app.get("/hybrid-omni")
 @app.get("/hybrid-omni/")
 def hybrid_omni_page() -> FileResponse:
-    return FileResponse(static_dir / "hybrid-omni.html")
+    return FileResponse(static_dir / "omni.html")
+
+
+@app.get("/seedance")
+@app.get("/seedance/")
+def seedance_page() -> FileResponse:
+    return FileResponse(static_dir / "seedance.html")
+
+
+@app.get("/minimax")
+@app.get("/minimax/")
+def minimax_page() -> FileResponse:
+    return FileResponse(static_dir / "minimax.html")
 
 
 @app.get("/assembly")
@@ -241,6 +274,9 @@ def _settings_for(provider: str) -> Settings:
         "omni": omni_settings,
         "grok": grok_settings,
         "hybrid_omni": hybrid_omni_settings,
+        "seedance": seedance_settings,
+        "minimax": minimax_settings,
+        **additional_hybrid_settings,
     }.get(provider, omni_settings)
 
 
@@ -271,6 +307,7 @@ def _config_payload(current: Settings) -> Dict[str, Any]:
         "video_output_root": str(current.video_output_root),
         "preserve_adapted_script_on_delete": True,
         "workflow": current.workflow,
+        "content_line": "hybrid" if current.is_hybrid else "pure_ai",
     }
 
 
@@ -285,6 +322,22 @@ def _path_settings_payload() -> Dict[str, Any]:
             hybrid_omni_settings.script_root,
             "input",
         ),
+        _path_field("seedance_script_root", "SEEDANCE_SCRIPT_ROOT", "Seedance 脚本输入路径", seedance_settings.script_root, "input"),
+        _path_field(
+            "seedance_segment_reference_root",
+            "SEEDANCE_SEGMENT_REFERENCE_ROOT",
+            "Seedance 原片拍摄质感来源图路径",
+            seedance_settings.segment_reference_root,
+            "input",
+        ),
+        _path_field("minimax_script_root", "MINIMAX_SCRIPT_ROOT", "MiniMax 脚本输入路径", minimax_settings.script_root, "input"),
+        _path_field(
+            "minimax_segment_reference_root",
+            "MINIMAX_SEGMENT_REFERENCE_ROOT",
+            "MiniMax 原片拍摄质感来源图路径",
+            minimax_settings.segment_reference_root,
+            "input",
+        ),
         _path_field("reference_root", "REFERENCE_ROOT", "产品参考图路径", omni_settings.reference_root, "input"),
         _path_field("video_output_root", "VIDEO_OUTPUT_ROOT", "Omni 视频输出路径", omni_settings.video_output_root, "output"),
         _path_field("grok_video_output_root", "GROK_VIDEO_OUTPUT_ROOT", "Grok 视频输出路径", grok_settings.video_output_root, "output"),
@@ -295,6 +348,8 @@ def _path_settings_payload() -> Dict[str, Any]:
             hybrid_omni_settings.video_output_root,
             "output",
         ),
+        _path_field("seedance_video_output_root", "SEEDANCE_VIDEO_OUTPUT_ROOT", "Seedance 视频输出路径", seedance_settings.video_output_root, "output"),
+        _path_field("minimax_video_output_root", "MINIMAX_VIDEO_OUTPUT_ROOT", "MiniMax 视频输出路径", minimax_settings.video_output_root, "output"),
     ]
     return {
         "fields": fields,
@@ -303,6 +358,8 @@ def _path_settings_payload() -> Dict[str, Any]:
             "omni": _config_payload(omni_settings),
             "grok": _config_payload(grok_settings),
             "hybrid_omni": _config_payload(hybrid_omni_settings),
+            "seedance": _config_payload(seedance_settings),
+            "minimax": _config_payload(minimax_settings),
         },
     }
 
@@ -323,8 +380,36 @@ def _api_settings_payload() -> Dict[str, Any]:
                 _api_field("grok_api_key", "GROK_API_KEY", "Grok API Key", "", field_type="password", secret=True, configured=bool(grok_settings.grok_api_key)),
             ],
         },
+        {
+            "title": "Seedance 图片 API Key",
+            "description": "只用于 Seedance 人物图和故事版图，不与 Omni 图片配置共用",
+            "fields": [
+                _api_field("seedance_image_api_key", "SEEDANCE_IMAGE_API_KEY", "图片 API Key", "", field_type="password", secret=True, configured=bool(seedance_settings.otu_api_key)),
+            ],
+        },
+        {
+            "title": "Seedance 视频 API Key",
+            "description": "只用于 Seedance 视频片段任务",
+            "fields": [
+                _api_field("seedance_video_api_key", "SEEDANCE_VIDEO_API_KEY", "视频 API Key", "", field_type="password", secret=True, configured=bool(seedance_settings.seedance_api_key)),
+            ],
+        },
+        {
+            "title": "MiniMax 图片 API Key",
+            "description": "只用于 MiniMax 人物图和故事版图，不与其他 Agent 共用",
+            "fields": [
+                _api_field("minimax_image_api_key", "MINIMAX_IMAGE_API_KEY", "图片 API Key", "", field_type="password", secret=True, configured=bool(minimax_settings.otu_api_key)),
+            ],
+        },
+        {
+            "title": "MiniMax 视频 API Key",
+            "description": "只用于 MiniMax 异步视频片段任务",
+            "fields": [
+                _api_field("minimax_video_api_key", "MINIMAX_VIDEO_API_KEY", "视频 API Key", "", field_type="password", secret=True, configured=bool(minimax_settings.minimax_api_key)),
+            ],
+        },
     ]
-    has_runtime_override = any(runtime_override_active(name) for name in ("otu", "grok")) or any(
+    has_runtime_override = any(runtime_override_active(name) for name in ("otu", "grok", "seedance_image", "seedance_video", "minimax_image", "minimax_video")) or any(
         key.startswith("OPC_RUNTIME_VIDEO_GENERATION_") and value
         for key, value in os.environ.items()
     )
@@ -336,6 +421,8 @@ def _api_settings_payload() -> Dict[str, Any]:
         "providers": {
             "omni": _config_payload(omni_settings),
             "grok": _config_payload(grok_settings),
+            "seedance": _config_payload(seedance_settings),
+            "minimax": _config_payload(minimax_settings),
         },
     }
 
@@ -413,10 +500,10 @@ def _provider_key(current: Settings) -> str:
 
 def _api_summary_payload() -> Dict[str, Any]:
     return {
-        "api_provider_count": 2,
-        "endpoint_count": 9,
-        "model_count": 8,
-        "description": "当前有 2 个 API 提供方；下方 Agent 功能行决定每个功能使用哪个模型和参数。",
+        "api_provider_count": 6,
+        "endpoint_count": 18,
+        "model_count": 13,
+        "description": "当前有 6 组独立 API 配置；Seedance 与 MiniMax 的图片、视频均分别使用独立地址、模型和密钥。",
         "api_inventory": [
             {
                 "api": "OTU API",
@@ -424,8 +511,8 @@ def _api_summary_payload() -> Dict[str, Any]:
                 "key_status": "已配置" if omni_settings.otu_api_key else "未配置",
                 "models": [
                     {
-                        "name": "gpt-image-2 / gpt-image-2-2K / gpt-image-2-4K",
-                        "role": "异步图片生成与图片编辑",
+                        "name": "gpt-image-2 / gpt-image-2-2K / gpt-image-2-4K / gpt-image-2.5",
+                        "role": "异步图片生成与图片编辑（2.5仅1K竖屏）",
                         "endpoints": ["/v1/videos", "/v1/videos/{task_id}"],
                         "params": ["JSON 提交任务并轮询结果；参数在 Agent 功能行设置"],
                     },
@@ -468,6 +555,58 @@ def _api_summary_payload() -> Dict[str, Any]:
                     },
                 ],
             },
+            {
+                "api": "Seedance 图片 API",
+                "base_url": seedance_settings.otu_base_url,
+                "key_status": "已配置" if seedance_settings.otu_api_key else "未配置",
+                "models": [
+                    {
+                        "name": seedance_settings.image_model,
+                        "role": "Seedance 人物图与故事版图（异步）",
+                        "endpoints": ["/v1/videos", "/v1/videos/{task_id}"],
+                        "params": ["独立地址、模型和密钥；gpt-image-2.5 固定 1K 竖屏"],
+                    },
+                ],
+            },
+            {
+                "api": "Seedance 视频 API",
+                "base_url": seedance_settings.seedance_base_url,
+                "key_status": "已配置" if seedance_settings.seedance_api_key else "未配置",
+                "models": [
+                    {
+                        "name": seedance_settings.seedance_model,
+                        "role": "Seedance 参考图生成视频",
+                        "endpoints": ["/api/v3/files/uploads", "/api/v3/contents/generations/tasks", "/api/v3/contents/generations/tasks/{task_id}"],
+                        "params": ["动态时长向上取整，最长 15 秒；参数在 Agent 功能行设置"],
+                    },
+                ],
+            },
+            {
+                "api": "MiniMax 图片 API",
+                "base_url": minimax_settings.otu_base_url,
+                "key_status": "已配置" if minimax_settings.otu_api_key else "未配置",
+                "models": [
+                    {
+                        "name": minimax_settings.image_model,
+                        "role": "MiniMax 人物图与故事版图（异步）",
+                        "endpoints": ["/v1/videos", "/v1/videos/{task_id}"],
+                        "params": ["独立地址、模型和密钥；gpt-image-2.5 固定 1K 竖屏"],
+                    },
+                ],
+            },
+            {
+                "api": "MiniMax 视频 API",
+                "base_url": minimax_settings.minimax_base_url,
+                "key_status": "已配置" if minimax_settings.minimax_api_key else "未配置",
+                "models": [
+                    {
+                        "name": minimax_settings.minimax_model,
+                        "role": "MiniMax 参考内容生成视频（异步）",
+                        "endpoints": ["/v1/videos", "/v1/videos/{task_id}"],
+                        "params": ["4-15 秒动态时长；支持多张参考图；付费提交不自动重试"],
+                    },
+                ],
+            },
         ],
         "agent_function_map": [
             {
@@ -486,6 +625,22 @@ def _api_summary_payload() -> Dict[str, Any]:
                     _agent_function_row(grok_settings, "grok_video_api_model", "功能3 生成Grok视频", "videos"),
                 ],
             },
+            {
+                "agent": "Seedance 片段产出 Agent",
+                "functions": [
+                    _agent_function_row(seedance_settings, "seedance_character_api_model", "功能1 按角色生成人物图（原片仅提取质感文字）", "characters"),
+                    _agent_function_row(seedance_settings, "seedance_storyboard_api_model", "功能2 生成故事版图", "storyboards"),
+                    _agent_function_row(seedance_settings, "seedance_video_api_model", "功能3 生成Seedance视频", "videos"),
+                ],
+            },
+            {
+                "agent": "MiniMax 片段产出 Agent",
+                "functions": [
+                    _agent_function_row(minimax_settings, "minimax_character_api_model", "功能1 按角色生成人物图（原片仅提取质感文字）", "characters"),
+                    _agent_function_row(minimax_settings, "minimax_storyboard_api_model", "功能2 生成故事版图", "storyboards"),
+                    _agent_function_row(minimax_settings, "minimax_video_api_model", "功能3 生成MiniMax视频", "videos"),
+                ],
+            },
         ],
     }
 
@@ -497,6 +652,11 @@ def _agent_function_row(current: Settings, key: str, function_label: str, stage:
         "videos": current.video_api_model,
     }[stage]
     options = _function_api_model_options(stage, selected)
+    if current.workflow in {"seedance", "minimax"} and stage in {"characters", "storyboards"}:
+        image_api_label = "Seedance 图片 API /" if current.workflow == "seedance" else "MiniMax 图片 API /"
+        for option in options:
+            if option["value"].startswith("otu:"):
+                option["label"] = option["label"].replace("OTU API /", image_api_label, 1)
     detail = _function_option_detail(current, stage, selected)
     option_details = {option["value"]: _function_option_detail(current, stage, option["value"]) for option in options}
     return {
@@ -515,6 +675,7 @@ def _function_api_model_options(stage: str, selected: str) -> List[Dict[str, str
             selected,
             [
                 "otu:gpt-image-2-4K",
+                "otu:gpt-image-2.5",
                 "otu:image2",
                 "grok:G-2.0",
             ],
@@ -527,6 +688,10 @@ def _function_api_model_options(stage: str, selected: str) -> List[Dict[str, str
                 "otu:omni_flash-10s",
                 "grok:X v1.5",
                 f"grok:{SKYREELS_VIDEO_MODEL}",
+                f"seedance:{seedance_settings.seedance_model}",
+                f"minimax:{minimax_settings.minimax_model}",
+                "minimax:minimax-h3",
+                "minimax:minimax-h3-max",
             ],
         )
     return [{"value": value, "label": _api_model_label(value)} for value in values]
@@ -534,8 +699,24 @@ def _function_api_model_options(stage: str, selected: str) -> List[Dict[str, str
 
 def _api_model_label(value: str) -> str:
     api, model = _split_api_model(value)
-    label = "RunningHub API" if api == "grok" else "OTU API"
-    return f"{label} / {model}"
+    label = "MiniMax API" if api == "minimax" else ("NoToken API" if api == "seedance" else ("RunningHub API" if api == "grok" else "OTU API"))
+    model_lower = model.lower()
+    if model_lower == "gpt-image-2.5":
+        capability = "异步 · 1K竖屏"
+    elif model_lower == "gpt-image-2-4k":
+        capability = "异步 · 4K"
+    elif model_lower == "gpt-image-2-2k":
+        capability = "异步 · 2K"
+    elif model_lower == "gpt-image-2":
+        capability = "异步"
+    elif model_lower == "image2":
+        capability = "同步 · 1K"
+    elif api == "grok" and model == "G-2.0":
+        capability = "异步 · 1K/2K/4K"
+    else:
+        capability = ""
+    suffix = f" [{capability}]" if capability else ""
+    return f"{label} / {model}{suffix}"
 
 
 def _function_param_controls(current: Settings, stage: str, value: str) -> List[Dict[str, Any]]:
@@ -558,15 +739,32 @@ def _function_param_controls(current: Settings, stage: str, value: str) -> List[
                     GROK_IMAGE_RESOLUTION_CHOICES,
                 ),
             ]
+        if model.lower() == "gpt-image-2.5":
+            size_choices = [IMAGE2_1K_SIZE_CHOICES[0]]
+        elif model.lower() == "image2":
+            size_choices = IMAGE2_1K_SIZE_CHOICES
+        else:
+            size_choices = IMAGE_SIZE_CHOICES
         return [
             _param_control(
                 f"{provider}_{role}_image_size",
                 "图片比例/尺寸",
-                getattr(current, f"{role}_image_size"),
-                IMAGE2_1K_SIZE_CHOICES if model.lower() == "image2" else IMAGE_SIZE_CHOICES,
+                "720x1280" if model.lower() == "gpt-image-2.5" else getattr(current, f"{role}_image_size"),
+                size_choices,
             )
         ]
 
+    if api == "seedance":
+        return [
+            _param_control(f"{provider}_function_video_aspect_ratio", "视频比例", current.function_video_aspect_ratio, ["9:16", "16:9", "1:1"]),
+            _param_control(f"{provider}_function_video_resolution", "视频分辨率", current.function_video_resolution, ["480p", "720p", "1080p"]),
+            _param_control(f"{provider}_function_video_duration", "最长片段秒数", current.function_video_duration, [("15", "按脚本动态，最长15秒")]),
+        ]
+    if api == "minimax":
+        return [
+            _param_control(f"{provider}_function_video_aspect_ratio", "视频比例", current.function_video_aspect_ratio, ["9:16", "16:9", "1:1", "4:3", "3:4", "21:9"]),
+            _param_control(f"{provider}_function_video_duration", "最长片段秒数", current.function_video_duration, [("15", "按脚本动态，4-15秒")]),
+        ]
     if api == "grok":
         if _is_skyreels_video_model(model):
             return [
@@ -594,7 +792,10 @@ def _control_value(controls: List[Dict[str, Any]], key_suffix: str, fallback: st
 
 def _function_option_detail(current: Settings, stage: str, value: str) -> Dict[str, Any]:
     api, model = _split_api_model(value)
-    api_label = "RunningHub API" if api == "grok" else "OTU API"
+    if current.workflow in {"seedance", "minimax"} and stage in {"characters", "storyboards"} and api == "otu":
+        api_label = "Seedance 图片 API" if current.workflow == "seedance" else "MiniMax 图片 API"
+    else:
+        api_label = "MiniMax 视频 API" if api == "minimax" else ("Seedance 视频 API" if api == "seedance" else ("RunningHub API" if api == "grok" else "OTU API"))
     controls = _function_param_controls(current, stage, value)
     if stage == "characters":
         if api == "grok":
@@ -624,7 +825,21 @@ def _function_option_detail(current: Settings, stage: str, value: str) -> Dict[s
             + ("；异步任务轮询" if _is_async_gpt_image_model(model) else "")
         )
     else:
-        if api == "grok":
+        if api == "seedance":
+            endpoint = "/api/v3/contents/generations/tasks"
+            params = (
+                f"ratio={_control_value(controls, 'video_aspect_ratio')}；"
+                f"resolution={_control_value(controls, 'video_resolution')}；"
+                "duration=按脚本向上取整，最长15s；付费提交不自动重试"
+            )
+        elif api == "minimax":
+            endpoint = "/v1/videos → /v1/videos/{task_id}"
+            params = (
+                f"aspect_ratio={_control_value(controls, 'video_aspect_ratio')}；"
+                f"resolution={_control_value(controls, 'video_resolution')}；"
+                "seconds=按脚本向上取整，4-15s；input_reference=参考图；付费提交不自动重试"
+            )
+        elif api == "grok":
             endpoint = "/openapi/v2/skyreels-v4/omni-reference-fast" if _is_skyreels_video_model(model) else "/openapi/v2/rhart-video-g/image-to-video"
             duration_note = (
                 f"按片段时长动态计算，最大15s，默认{_control_value(controls, 'video_duration')}s"
@@ -654,7 +869,12 @@ def _is_skyreels_video_model(model: str) -> bool:
 
 
 def _is_async_gpt_image_model(model: str) -> bool:
-    return str(model).lower() in {"gpt-image-2", "gpt-image-2-2k", "gpt-image-2-4k"}
+    return str(model).lower() in {
+        "gpt-image-2",
+        "gpt-image-2-2k",
+        "gpt-image-2-4k",
+        "gpt-image-2.5",
+    }
 
 
 def _path_field(key: str, env_key: str, label: str, value: Path, kind: str) -> Dict[str, Any]:
@@ -772,15 +992,21 @@ def _job_locked_script_paths(job: Dict[str, Any]) -> tuple[bool, set[Path]]:
 
 
 def _reload_runtime_settings() -> None:
-    global omni_settings, grok_settings, hybrid_omni_settings, settings, job_managers, job_manager
+    global omni_settings, grok_settings, hybrid_omni_settings, seedance_settings, minimax_settings, additional_hybrid_settings, settings, job_managers, job_manager
     omni_settings = load_settings("omni")
     grok_settings = load_settings("grok")
     hybrid_omni_settings = load_hybrid_omni_settings()
+    seedance_settings = load_seedance_settings()
+    minimax_settings = load_minimax_settings()
+    additional_hybrid_settings = {f"hybrid_{provider}": load_hybrid_settings(provider) for provider in ("grok", "seedance", "minimax")}
     settings = omni_settings
     job_managers = {
         "omni": JobManager(omni_settings),
         "grok": JobManager(grok_settings),
         "hybrid_omni": JobManager(hybrid_omni_settings),
+        "seedance": JobManager(seedance_settings),
+        "minimax": JobManager(minimax_settings),
+        **{key: JobManager(current) for key, current in additional_hybrid_settings.items()},
     }
     job_manager = job_managers["omni"]
     _clear_catalog_cache()
@@ -809,12 +1035,30 @@ def _candidate_signature(current: Settings, candidate: ScriptCandidate) -> str:
             reference_signatures.append(f"{path}:{reference_stat.st_mtime_ns}:{reference_stat.st_size}")
         except OSError:
             reference_signatures.append(f"{path}:missing")
+    if current.workflow in {"seedance", "minimax"} and current.segment_reference_root is not None:
+        video_id = script_source_video_id(candidate.md_path.name)
+        if video_id:
+            path = current.segment_reference_root / candidate.product_name / video_id / "人物参考图.png"
+            try:
+                source_stat = path.stat()
+                reference_signatures.append(f"{path}:{source_stat.st_mtime_ns}:{source_stat.st_size}")
+            except OSError:
+                reference_signatures.append(f"{path}:missing")
+    if current.workflow in {"seedance", "minimax"}:
+        prefix = f"{current.artifact_prefix}-" if current.artifact_prefix else ""
+        for path in sorted(candidate.md_path.parent.glob(f"{candidate.md_path.stem}-片段*-{prefix}人物图*")):
+            try:
+                asset_stat = path.stat()
+            except OSError:
+                continue
+            reference_signatures.append(f"{path}:{asset_stat.st_mtime_ns}:{asset_stat.st_size}")
     identity = "\n".join(
         str(value or "")
         for value in (
             candidate.md_path,
             stat.st_mtime_ns,
             stat.st_size,
+            script_freshness_signature(candidate.md_path),
             *reference_signatures,
             current.provider,
             current.workflow,
@@ -865,15 +1109,27 @@ def _archive_active_paths(current: Settings, records: List[Dict[str, Any]]) -> L
         md_path = str(record.get("md_path") or "")
         product_name = str(record.get("product_name") or "").strip()
         if md_path and product_name:
-            active_paths.add(str((current.script_root / product_name / Path(md_path).name).resolve()))
+            active_path = (current.script_root / product_name / Path(md_path).name).resolve()
+            if active_path.is_file():
+                if adaptation_freshness(active_path)["state"] == "stale":
+                    continue
+                if file_fingerprint(active_path) != file_fingerprint(Path(md_path)):
+                    continue
+            active_paths.add(str(active_path))
     return sorted(active_paths)
 
 
+def _uses_export_archive(current: Settings) -> bool:
+    return current.workflow in {"standard", "seedance", "minimax"} and getattr(current, "content_line", "pure_ai") != "hybrid"
+
+
 def _full_catalog_payload(current: Settings) -> Dict[str, Any]:
-    scripts = scan_scripts(current, include_archived=current.workflow == "standard")
+    uses_export_archive = _uses_export_archive(current)
+    scripts = scan_scripts(current, include_archived=uses_export_archive)
     records = [script_to_dict(current, script) for script in scripts]
     for script, record in zip(scripts, records):
         record["scan_key"] = str(script.md_path.resolve())
+        record["freshness_signature"] = script_freshness_signature(script.md_path)
         record["scan_signature"] = _candidate_signature(
             current,
             ScriptCandidate(
@@ -892,7 +1148,7 @@ def _full_catalog_payload(current: Settings) -> Dict[str, Any]:
             ),
         )
         record["temperature"] = "cold" if record.get("complete") or record.get("exported") else "hot"
-    archive_paths = _archive_active_paths(current, records) if current.workflow == "standard" else []
+    archive_paths = _archive_active_paths(current, records) if uses_export_archive else []
     return {
         "summary": _catalog_summary_from_records(records),
         "scripts": records,
@@ -916,14 +1172,19 @@ def _incremental_catalog_payload(current: Settings, cache_key: str) -> Dict[str,
         payload = _full_catalog_payload(current)
         payload["scan_state"]["mode"] = "migration_full"
         return payload
-    archived_records = [record for record in previous.get("scripts", []) if record.get("exported") and current.workflow == "standard"]
-    archive_paths = _archive_active_paths(current, archived_records) if current.workflow == "standard" else []
+    uses_export_archive = _uses_export_archive(current)
+    archived_records = [record for record in previous.get("scripts", []) if record.get("exported") and uses_export_archive]
+    archive_paths = _archive_active_paths(current, archived_records) if uses_export_archive else []
     candidates = discover_active_script_candidates(current, archive_paths)
-    previous_active = [record for record in previous.get("scripts", []) if not record.get("exported") or current.workflow != "standard"]
+    previous_active = [record for record in previous.get("scripts", []) if not record.get("exported") or not uses_export_archive]
 
     def build(candidate: ScriptCandidate) -> Dict[str, Any] | None:
         script = load_script_candidate(candidate)
-        return script_to_dict(current, script) if script else None
+        if not script:
+            return None
+        record = script_to_dict(current, script)
+        record["freshness_signature"] = script_freshness_signature(script.md_path)
+        return record
 
     active_records, stats = incremental_records(
         previous_active,
@@ -948,6 +1209,57 @@ def _incremental_catalog_payload(current: Settings, cache_key: str) -> Dict[str,
     }
 
 
+def _refresh_known_catalog_records(current: Settings, payload: Dict[str, Any]) -> Dict[str, Any]:
+    records = list(payload.get("scripts", []))
+    known_active = {record.get("md_path") for record in records if not record.get("exported")}
+    changed = False
+    for index, record in enumerate(list(records)):
+        path = Path(str(record.get("md_path") or ""))
+        archived = bool(record.get("exported"))
+        if archived:
+            path = current.script_root / str(record.get("product_name") or "") / path.name
+            if str(path) in known_active or not path.is_file():
+                continue
+            if adaptation_freshness(path)["state"] != "stale" and file_fingerprint(path) == file_fingerprint(Path(record["md_path"])):
+                continue
+        if not path.is_file():
+            continue
+        signature = script_freshness_signature(path)
+        if not archived and record.get("freshness_signature") == signature:
+            continue
+        candidate = ScriptCandidate(
+            product_name=str(record.get("product_name") or ""),
+            product_dir=Path(record["product_dir"]) if record.get("product_dir") else path.parent,
+            md_path=path,
+            reference_image=Path(record["reference_image"]) if record.get("reference_image") else None,
+            reference_images=tuple(Path(item["path"]) for item in record.get("reference_images", []) if item.get("path")),
+            batch_id=str(record.get("batch_id") or ""),
+            batch_label=str(record.get("batch_label") or ""),
+            batch_source=str(record.get("batch_source") or ""),
+            source_script=str(record.get("source_script") or ""),
+            created_at=str(record.get("created_at") or ""),
+            upstream_script_path=str(record.get("upstream_script_path") or ""),
+            script_type=str(record.get("script_type") or ""),
+        )
+        script = load_script_candidate(candidate)
+        if not script:
+            continue
+        updated = script_to_dict(current, script)
+        updated.update(scan_key=str(path.resolve()), scan_signature=_candidate_signature(current, candidate), freshness_signature=signature)
+        updated["temperature"] = "cold" if updated.get("complete") or updated.get("exported") else "hot"
+        if archived:
+            records.append(updated)
+            known_active.add(str(path))
+        else:
+            records[index] = updated
+        changed = True
+    if not changed:
+        return payload
+    result = {**payload, "scripts": records, "summary": _catalog_summary_from_records(records)}
+    save_snapshot("video-generation", _catalog_snapshot_key(current), {key: value for key, value in result.items() if key != "scan_index"})
+    return result
+
+
 def _catalog_payload(current: Settings, *, refresh: bool = False, full: bool = False) -> Dict[str, Any]:
     cache_key = _catalog_snapshot_key(current)
     with _catalog_cache_lock:
@@ -970,6 +1282,7 @@ def _catalog_payload(current: Settings, *, refresh: bool = False, full: bool = F
             cache_key,
             lambda: {"summary": summarize_catalog(current, []), "scripts": []},
         )
+        payload = _refresh_known_catalog_records(current, payload)
     with _catalog_cache_lock:
         _catalog_cache[cache_key] = (time.monotonic(), payload)
     return payload
@@ -990,6 +1303,7 @@ def _run_pipeline(provider: str, request: RunRequest) -> Dict[str, Any]:
             script_paths=request.script_paths,
             script_concurrency=request.script_concurrency,
             reference_images=request.reference_images,
+            source_reference_segments=request.source_reference_segments,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=_safe(str(exc)))
@@ -1008,7 +1322,7 @@ def _export_completed(provider: str, request: ExportRequest) -> Dict[str, Any]:
     current = _settings_for(provider)
     try:
         scripts = scan_scripts(current)
-        if current.workflow == "hybrid_omni":
+        if current.is_hybrid:
             result = deliver_hybrid_scripts(current, scripts, request.script_paths)
         else:
             result = export_completed_scripts(current, scripts, request.script_paths)
@@ -1024,7 +1338,7 @@ def _restore_exported(provider: str, request: RestoreRequest) -> Dict[str, Any]:
     current = _settings_for(provider)
     try:
         scripts = scan_scripts(current, include_archived=True)
-        if current.workflow == "hybrid_omni":
+        if current.is_hybrid:
             result = restore_hybrid_deliveries(current, scripts, request.script_paths)
         else:
             result = restore_exported_scripts(current, scripts, request.script_paths, bool(request.restore_videos))
@@ -1104,6 +1418,8 @@ def _delete_scripts(provider: str, request: ScriptDeleteRequest) -> Dict[str, An
                     storyboard_meta_path(video_path),
                 ]
             )
+            if current.workflow in {"seedance", "minimax"}:
+                deletion_plan.extend(character_board_assets(character_path))
 
     deleted: List[str] = []
     try:
@@ -1186,11 +1502,20 @@ def _delete_artifact(current: Settings, request: ArtifactDeleteRequest) -> Dict[
 
     deleted = [str(target)]
     try:
+        companions = (
+            character_board_assets(target)
+            if current.workflow in {"seedance", "minimax"} and target.name.endswith("人物图.png")
+            else []
+        )
         target.unlink()
         meta_path = storyboard_meta_path(target)
         if meta_path.exists() and meta_path.is_file() and _is_deletable_storyboard_meta(current, meta_path):
             meta_path.unlink()
             deleted.append(str(meta_path))
+        for companion in companions:
+            if companion.is_file():
+                companion.unlink()
+                deleted.append(str(companion))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=_safe(f"删除文件失败：{exc}"))
     return {"deleted": deleted}
@@ -1237,10 +1562,16 @@ def save_path_settings(request: PathSettingsRequest) -> Dict[str, Any]:
         "SCRIPT_ROOT": request.script_root.strip(),
         "GROK_SCRIPT_ROOT": request.grok_script_root.strip(),
         "HYBRID_OMNI_SCRIPT_ROOT": request.hybrid_omni_script_root.strip(),
+        "SEEDANCE_SCRIPT_ROOT": request.seedance_script_root.strip(),
+        "SEEDANCE_SEGMENT_REFERENCE_ROOT": request.seedance_segment_reference_root.strip(),
+        "MINIMAX_SCRIPT_ROOT": request.minimax_script_root.strip(),
+        "MINIMAX_SEGMENT_REFERENCE_ROOT": request.minimax_segment_reference_root.strip(),
         "REFERENCE_ROOT": request.reference_root.strip(),
         "VIDEO_OUTPUT_ROOT": request.video_output_root.strip(),
         "GROK_VIDEO_OUTPUT_ROOT": request.grok_video_output_root.strip(),
         "HYBRID_OMNI_VIDEO_OUTPUT_ROOT": request.hybrid_omni_video_output_root.strip(),
+        "SEEDANCE_VIDEO_OUTPUT_ROOT": request.seedance_video_output_root.strip(),
+        "MINIMAX_VIDEO_OUTPUT_ROOT": request.minimax_video_output_root.strip(),
     }
     if any(not value for value in updates.values()):
         raise HTTPException(status_code=400, detail="路径不能为空")
@@ -1264,6 +1595,12 @@ def save_api_settings(request: Dict[str, Any]) -> Dict[str, Any]:
         "grok_character_api_model": "GROK_CHARACTER_API_MODEL",
         "grok_storyboard_api_model": "GROK_STORYBOARD_API_MODEL",
         "grok_video_api_model": "GROK_VIDEO_API_MODEL",
+        "seedance_character_api_model": "SEEDANCE_CHARACTER_API_MODEL",
+        "seedance_storyboard_api_model": "SEEDANCE_STORYBOARD_API_MODEL",
+        "seedance_video_api_model": "SEEDANCE_VIDEO_API_MODEL",
+        "minimax_character_api_model": "MINIMAX_CHARACTER_API_MODEL",
+        "minimax_storyboard_api_model": "MINIMAX_STORYBOARD_API_MODEL",
+        "minimax_video_api_model": "MINIMAX_VIDEO_API_MODEL",
         "omni_character_image_size": "OMNI_CHARACTER_IMAGE_SIZE",
         "omni_character_image_aspect_ratio": "OMNI_CHARACTER_IMAGE_ASPECT_RATIO",
         "omni_character_image_resolution": "OMNI_CHARACTER_IMAGE_RESOLUTION",
@@ -1284,6 +1621,16 @@ def save_api_settings(request: Dict[str, Any]) -> Dict[str, Any]:
         "grok_function_video_aspect_ratio": "GROK_FUNCTION_VIDEO_ASPECT_RATIO",
         "grok_function_video_resolution": "GROK_FUNCTION_VIDEO_RESOLUTION",
         "grok_function_video_duration": "GROK_FUNCTION_VIDEO_DURATION",
+        "seedance_character_image_size": "SEEDANCE_CHARACTER_IMAGE_SIZE",
+        "seedance_storyboard_image_size": "SEEDANCE_STORYBOARD_IMAGE_SIZE",
+        "seedance_function_video_aspect_ratio": "SEEDANCE_FUNCTION_VIDEO_ASPECT_RATIO",
+        "seedance_function_video_resolution": "SEEDANCE_FUNCTION_VIDEO_RESOLUTION",
+        "seedance_function_video_duration": "SEEDANCE_FUNCTION_VIDEO_DURATION",
+        "minimax_character_image_size": "MINIMAX_CHARACTER_IMAGE_SIZE",
+        "minimax_storyboard_image_size": "MINIMAX_STORYBOARD_IMAGE_SIZE",
+        "minimax_function_video_aspect_ratio": "MINIMAX_FUNCTION_VIDEO_ASPECT_RATIO",
+        "minimax_function_video_resolution": "MINIMAX_FUNCTION_VIDEO_RESOLUTION",
+        "minimax_function_video_duration": "MINIMAX_FUNCTION_VIDEO_DURATION",
     }
     for payload_key, env_key in payload_env_map.items():
         value = _payload_text(request, payload_key, required=False)
@@ -1295,11 +1642,23 @@ def save_api_settings(request: Dict[str, Any]) -> Dict[str, Any]:
             os.environ[target_key] = value
         otu_key = _payload_text(request, "otu_api_key", required=False)
         grok_key = _payload_text(request, "grok_api_key", required=False)
+        seedance_image_key = _payload_text(request, "seedance_image_api_key", required=False)
+        seedance_video_key = _payload_text(request, "seedance_video_api_key", required=False)
+        minimax_image_key = _payload_text(request, "minimax_image_api_key", required=False)
+        minimax_video_key = _payload_text(request, "minimax_video_api_key", required=False)
         if otu_key:
             set_runtime_overrides("otu", {"api_key": otu_key})
         if grok_key:
             set_runtime_overrides("grok", {"api_key": grok_key})
-        if runtime_updates or otu_key or grok_key:
+        if seedance_image_key:
+            set_runtime_overrides("seedance_image", {"api_key": seedance_image_key})
+        if seedance_video_key:
+            set_runtime_overrides("seedance_video", {"api_key": seedance_video_key})
+        if minimax_image_key:
+            set_runtime_overrides("minimax_image", {"api_key": minimax_image_key})
+        if minimax_video_key:
+            set_runtime_overrides("minimax_video", {"api_key": minimax_video_key})
+        if runtime_updates or otu_key or grok_key or seedance_image_key or seedance_video_key or minimax_image_key or minimax_video_key:
             _reload_runtime_settings()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=_safe(str(exc)))
@@ -1550,6 +1909,214 @@ def delete_hybrid_omni_artifact(request: ArtifactDeleteRequest) -> Dict[str, Any
     return _delete_artifact(hybrid_omni_settings, request)
 
 
+@app.get("/seedance/api/config")
+def get_seedance_config() -> Dict[str, Any]:
+    return _config_payload(seedance_settings)
+
+
+@app.get("/seedance/api/catalog")
+def get_seedance_catalog(refresh: bool = False, full: bool = False) -> Dict[str, Any]:
+    return _catalog_payload(seedance_settings, refresh=refresh, full=full)
+
+
+@app.get("/seedance/api/script")
+def get_seedance_script(path: str = Query(...)) -> Dict[str, str]:
+    return _script_text(seedance_settings, path)
+
+
+@app.post("/seedance/api/run")
+def run_seedance_pipeline(request: RunRequest) -> Dict[str, Any]:
+    return _run_pipeline("seedance", request)
+
+
+@app.post("/seedance/api/export-completed")
+def export_seedance_completed(request: ExportRequest) -> Dict[str, Any]:
+    return _export_completed("seedance", request)
+
+
+@app.post("/seedance/api/restore-exported")
+def restore_seedance_exported(request: RestoreRequest) -> Dict[str, Any]:
+    return _restore_exported("seedance", request)
+
+
+@app.delete("/seedance/api/scripts")
+def delete_seedance_scripts(request: ScriptDeleteRequest) -> Dict[str, Any]:
+    return _delete_scripts("seedance", request)
+
+
+@app.delete("/seedance/api/archived-scripts")
+def delete_seedance_archived_scripts(request: ScriptDeleteRequest) -> Dict[str, Any]:
+    return _delete_archived("seedance", request)
+
+
+@app.post("/seedance/api/cancel")
+def cancel_seedance_jobs(request: CancelRequest = CancelRequest()) -> Dict[str, Any]:
+    return _cancel_jobs("seedance", request)
+
+
+@app.post("/seedance/api/jobs/concurrency")
+def update_seedance_job_concurrency(request: ConcurrencyRequest) -> Dict[str, Any]:
+    return _update_job_concurrency("seedance", request)
+
+
+@app.get("/seedance/api/jobs")
+def list_seedance_jobs() -> Dict[str, Any]:
+    return _list_jobs("seedance")
+
+
+@app.get("/seedance/api/jobs/{job_id}")
+def get_seedance_job(job_id: str) -> Dict[str, Any]:
+    return _get_job("seedance", job_id)
+
+
+@app.get("/seedance/api/artifact")
+def seedance_artifact(path: str = Query(...)) -> FileResponse:
+    return _artifact(seedance_settings, path)
+
+
+@app.delete("/seedance/api/artifact")
+def delete_seedance_artifact(request: ArtifactDeleteRequest) -> Dict[str, Any]:
+    return _delete_artifact(seedance_settings, request)
+
+
+@app.get("/minimax/api/config")
+def get_minimax_config() -> Dict[str, Any]:
+    return _config_payload(minimax_settings)
+
+
+@app.get("/minimax/api/catalog")
+def get_minimax_catalog(refresh: bool = False, full: bool = False) -> Dict[str, Any]:
+    return _catalog_payload(minimax_settings, refresh=refresh, full=full)
+
+
+@app.get("/minimax/api/script")
+def get_minimax_script(path: str = Query(...)) -> Dict[str, str]:
+    return _script_text(minimax_settings, path)
+
+
+@app.post("/minimax/api/run")
+def run_minimax_pipeline(request: RunRequest) -> Dict[str, Any]:
+    return _run_pipeline("minimax", request)
+
+
+@app.post("/minimax/api/export-completed")
+def export_minimax_completed(request: ExportRequest) -> Dict[str, Any]:
+    return _export_completed("minimax", request)
+
+
+@app.post("/minimax/api/restore-exported")
+def restore_minimax_exported(request: RestoreRequest) -> Dict[str, Any]:
+    return _restore_exported("minimax", request)
+
+
+@app.delete("/minimax/api/scripts")
+def delete_minimax_scripts(request: ScriptDeleteRequest) -> Dict[str, Any]:
+    return _delete_scripts("minimax", request)
+
+
+@app.delete("/minimax/api/archived-scripts")
+def delete_minimax_archived_scripts(request: ScriptDeleteRequest) -> Dict[str, Any]:
+    return _delete_archived("minimax", request)
+
+
+@app.post("/minimax/api/cancel")
+def cancel_minimax_jobs(request: CancelRequest = CancelRequest()) -> Dict[str, Any]:
+    return _cancel_jobs("minimax", request)
+
+
+@app.post("/minimax/api/jobs/concurrency")
+def update_minimax_job_concurrency(request: ConcurrencyRequest) -> Dict[str, Any]:
+    return _update_job_concurrency("minimax", request)
+
+
+@app.get("/minimax/api/jobs")
+def list_minimax_jobs() -> Dict[str, Any]:
+    return _list_jobs("minimax")
+
+
+@app.get("/minimax/api/jobs/{job_id}")
+def get_minimax_job(job_id: str) -> Dict[str, Any]:
+    return _get_job("minimax", job_id)
+
+
+@app.get("/minimax/api/artifact")
+def minimax_artifact(path: str = Query(...)) -> FileResponse:
+    return _artifact(minimax_settings, path)
+
+
+@app.delete("/minimax/api/artifact")
+def delete_minimax_artifact(request: ArtifactDeleteRequest) -> Dict[str, Any]:
+    return _delete_artifact(minimax_settings, request)
+
+
+def _register_hybrid_provider_routes(provider: str) -> None:
+    key = f"hybrid_{provider}"
+    base_path = f"/hybrid-{provider}/api"
+
+    def config() -> Dict[str, Any]:
+        return _config_payload(_settings_for(key))
+
+    def catalog(refresh: bool = False, full: bool = False) -> Dict[str, Any]:
+        return _catalog_payload(_settings_for(key), refresh=refresh, full=full)
+
+    def script(path: str = Query(...)) -> Dict[str, str]:
+        return _script_text(_settings_for(key), path)
+
+    def run(request: RunRequest) -> Dict[str, Any]:
+        return _run_pipeline(key, request)
+
+    def export(request: ExportRequest) -> Dict[str, Any]:
+        return _export_completed(key, request)
+
+    def restore(request: RestoreRequest) -> Dict[str, Any]:
+        return _restore_exported(key, request)
+
+    def delete_scripts(request: ScriptDeleteRequest) -> Dict[str, Any]:
+        return _delete_scripts(key, request)
+
+    def delete_archived(request: ScriptDeleteRequest) -> Dict[str, Any]:
+        return _delete_archived(key, request)
+
+    def cancel(request: CancelRequest = CancelRequest()) -> Dict[str, Any]:
+        return _cancel_jobs(key, request)
+
+    def concurrency(request: ConcurrencyRequest) -> Dict[str, Any]:
+        return _update_job_concurrency(key, request)
+
+    def jobs() -> Dict[str, Any]:
+        return _list_jobs(key)
+
+    def job(job_id: str) -> Dict[str, Any]:
+        return _get_job(key, job_id)
+
+    def artifact(path: str = Query(...)) -> FileResponse:
+        return _artifact(_settings_for(key), path)
+
+    def delete_artifact(request: ArtifactDeleteRequest) -> Dict[str, Any]:
+        return _delete_artifact(_settings_for(key), request)
+
+    for path, endpoint, method in (
+        ("/config", config, "GET"),
+        ("/catalog", catalog, "GET"),
+        ("/script", script, "GET"),
+        ("/run", run, "POST"),
+        ("/export-completed", export, "POST"),
+        ("/restore-exported", restore, "POST"),
+        ("/scripts", delete_scripts, "DELETE"),
+        ("/archived-scripts", delete_archived, "DELETE"),
+        ("/cancel", cancel, "POST"),
+        ("/jobs/concurrency", concurrency, "POST"),
+        ("/jobs", jobs, "GET"),
+        ("/jobs/{job_id}", job, "GET"),
+        ("/artifact", artifact, "GET"),
+        ("/artifact", delete_artifact, "DELETE"),
+    ):
+        app.add_api_route(base_path + path, endpoint, methods=[method])
+
+
+for _hybrid_provider in ("grok", "seedance", "minimax"):
+    _register_hybrid_provider_routes(_hybrid_provider)
+
 
 
 def _is_allowed_artifact(current: Settings, target: Path) -> bool:
@@ -1568,7 +2135,7 @@ def _is_deletable_artifact(current: Settings, target: Path) -> bool:
     name = target.name
     if "-片段" not in name:
         return False
-    if not any(token in name for token in ("人物图", "故事版", "omni", "grok")):
+    if not any(token in name.lower() for token in ("人物图", "故事版", "omni", "grok", "seedance", "minimax")):
         return False
     roots = [
         current.script_root.resolve(),
@@ -1603,7 +2170,7 @@ def _is_deletable_storyboard_meta(current: Settings, target: Path) -> bool:
 
 
 def _safe(text: str) -> str:
-    return mask_secrets(text, [*omni_settings.secret_values(), *grok_settings.secret_values()])
+    return mask_secrets(text, [*omni_settings.secret_values(), *grok_settings.secret_values(), *seedance_settings.secret_values(), *minimax_settings.secret_values()])
 
 
 app.include_router(assembly_router)

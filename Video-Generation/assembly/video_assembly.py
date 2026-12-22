@@ -64,7 +64,7 @@ COUNTRY_LANGUAGE_CODES = {
     "IT": "it",
     "MY": "ms",
     "NL": "nl",
-    "PH": "en",
+    "PH": "tl",
     "TH": "th",
     "UK": "en",
     "US": "en",
@@ -180,7 +180,7 @@ def read_json_object(path: Path | None) -> dict:
 
 
 def is_cleanable_media(path: Path) -> bool:
-    return path.suffix.lower() in CLEANABLE_MEDIA_EXTS or path.name.endswith(".product-lock.json")
+    return path.suffix.lower() in CLEANABLE_MEDIA_EXTS or path.name.endswith((".product-lock.json", ".characters.json"))
 
 
 def cleanup_candidates(script_dir: Path, md_path: Path | None, marker_path: Path | None = None) -> list[Path]:
@@ -393,17 +393,43 @@ def caption_language(md_path: Path) -> str:
     return COUNTRY_LANGUAGE_CODES.get(country_match.group(1), "en") if country_match else "en"
 
 
+def caption_model_path() -> Path:
+    cache_root = Path(os.environ.get("VIDEO_ASSEMBLY_CAPTION_CACHE_ROOT", str(RUNTIME_ROOT / "cache" / "huggingface")))
+    model = os.environ.get("VIDEO_ASSEMBLY_WHISPER_MODEL", "medium")
+    return cache_root / f"faster-whisper-{'large-v3' if model == 'large' else model}"
+
+
+def caption_runtime_status() -> dict:
+    model = os.environ.get("VIDEO_ASSEMBLY_WHISPER_MODEL", "medium")
+    backend = "mlx-whisper" if sys.platform == "darwin" else "faster-whisper"
+    model_path = caption_model_path()
+    missing = []
+    if not CAPTION_TOOL_PATH.is_file():
+        missing.append("字幕程序")
+    if not (CAPTION_TOOL_ROOT / "fonts" / "Roboto-Black.ttf").is_file():
+        missing.append("字幕字体")
+    if backend == "faster-whisper":
+        if importlib.util.find_spec("faster_whisper") is None:
+            missing.append("faster-whisper 转写组件")
+        required_files = [model_path / name for name in ("model.bin", "config.json", "tokenizer.json")]
+        vocabulary_files = [model_path / name for name in ("vocabulary.json", "vocabulary.txt")]
+        if not all(path.is_file() and path.stat().st_size for path in required_files) or not any(
+            path.is_file() and path.stat().st_size for path in vocabulary_files
+        ):
+            missing.append(f"Whisper {model} 本地模型")
+    elif not (RUNTIME_ROOT / "bin" / "uvx").is_file():
+        missing.append("mlx-whisper 运行工具")
+    return {
+        "ok": not missing,
+        "backend": backend,
+        "model": model,
+        "path": str(model_path if backend == "faster-whisper" else RUNTIME_ROOT),
+        "detail": "缺少" + "、".join(missing) if missing else f"本地 Whisper {model} 已就绪",
+    }
+
+
 def caption_runtime_ready() -> bool:
-    transcription_ready = (
-        importlib.util.find_spec("faster_whisper") is not None
-        if os.name == "nt"
-        else (RUNTIME_ROOT / "bin" / "uvx").is_file()
-    )
-    return (
-        CAPTION_TOOL_PATH.is_file()
-        and (CAPTION_TOOL_ROOT / "fonts" / "Roboto-Black.ttf").is_file()
-        and transcription_ready
-    )
+    return caption_runtime_status()["ok"]
 
 
 def run_karaoke_captioner(input_path: Path, output_path: Path, md_path: Path, project_dir: Path) -> None:
@@ -413,7 +439,7 @@ def run_karaoke_captioner(input_path: Path, output_path: Path, md_path: Path, pr
         verify_finished_output(output_path)
         return
     if not caption_runtime_ready():
-        raise RuntimeError("TikTok 卡拉 OK 字幕运行依赖不完整")
+        raise RuntimeError(f"TikTok 卡拉 OK 字幕未就绪：{caption_runtime_status()['detail']}")
     caption_dir = project_dir / "captions"
     caption_dir.mkdir(parents=True, exist_ok=True)
     command = [
@@ -433,12 +459,12 @@ def run_karaoke_captioner(input_path: Path, output_path: Path, md_path: Path, pr
         output_path.name,
     ]
     env = runtime_env()
+    env.pop("DEEPGRAM_API_KEY", None)
     env["UV_CACHE_DIR"] = str(RUNTIME_ROOT / "cache" / "uv")
-    env["HF_HOME"] = str(RUNTIME_ROOT / "cache" / "huggingface")
-    if os.name != "nt":
-        env.pop("DEEPGRAM_API_KEY", None)
-        env["UV_OFFLINE"] = "1"
-        env["HF_HUB_OFFLINE"] = "1"
+    env["HF_HOME"] = os.environ.get("VIDEO_ASSEMBLY_CAPTION_CACHE_ROOT", str(RUNTIME_ROOT / "cache" / "huggingface"))
+    env["VIDEO_ASSEMBLY_CAPTION_CACHE_ROOT"] = env["HF_HOME"]
+    env["UV_OFFLINE"] = "1"
+    env["HF_HUB_OFFLINE"] = "1"
     proc = run(command, cwd=CAPTION_TOOL_ROOT, env=env)
     if proc.returncode != 0:
         raise RuntimeError(f"TikTok 卡拉 OK 字幕生成失败\n{proc.stdout}")
@@ -551,6 +577,8 @@ def write_json_atomic(path: Path, payload: dict) -> None:
 def media_type(path: Path) -> str:
     if path.name.endswith(".product-lock.json"):
         return "storyboard_meta"
+    if path.name.endswith(".characters.json"):
+        return "character_meta"
     if path.suffix.lower() in VIDEO_EXTS | {".webm"}:
         return "video"
     return "image"

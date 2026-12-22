@@ -39,6 +39,14 @@
         <div class="ruleTitle">离线依赖</div>
         <div class="checkList" id="runtimeChecks"></div>
 
+        <div class="ruleTitle">可选字幕</div>
+        <div class="checkRow" id="captionRuntimeCheck">
+          <i class="checkDot"></i>
+          <span>逐词字幕</span>
+          <code id="captionRuntimeState">检查中</code>
+        </div>
+        <p class="captionRuntimeDetail" id="captionRuntimeDetail">正在检查逐词字幕运行环境</p>
+
         <div class="ruleTitle">拼接规则</div>
         <dl class="ruleList">
           <div><dt>画面</dt><dd>1080 × 1920 · 30 fps</dd></div>
@@ -152,11 +160,12 @@
               <input type="radio" name="captionMode" value="none" checked />
               <span><b>不生成字幕</b><small>默认，不增加处理时间</small></span>
             </label>
-            <label>
-              <input type="radio" name="captionMode" value="karaoke" />
+            <label id="karaokeCaptionOption">
+              <input type="radio" name="captionMode" value="karaoke" aria-describedby="confirmCaptionRuntime" disabled />
               <span><b>TikTok 卡拉 OK 逐词高亮</b><small>按销售国家语言进行本地 Whisper 真实转写</small></span>
             </label>
           </div>
+          <p class="captionRuntimeDetail" id="confirmCaptionRuntime" role="status">正在检查逐词字幕运行环境</p>
         </fieldset>
       </div>
       <div class="modalFoot">

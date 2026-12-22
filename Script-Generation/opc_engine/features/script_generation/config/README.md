@@ -5,7 +5,7 @@
 ## 文件说明
 
 - `script_generation_rewrite_prompt.md`：脚本产出复刻提示词，只维护复刻规则和输出格式。
-- `script_generation_mutation_prompt.md`：裂变提示词；勾选页面里的「是否裂变」时，会在脚本产出后按这份提示词和当前产品错题本执行单一裂变流程，并只保存裂变后的最终结果。
+- `script_generation_mutation_prompt.md`：裂变提示词；勾选页面里的「是否裂变」表示用户已确认现有复刻稿，系统只基于该复刻稿和当前产品错题本执行裂变。复刻稿不存在时先提示用户取消勾选并完成复刻，不会自动复刻。
 - `inputs.example.json`：脚本生成输入配置示例，不放真实产品资料、竞品脚本路径或密钥。
 - `model_defaults.json`：旧版共享模型配置；当前版本首次运行时会在 Application Support 中自动创建运行配置。
 

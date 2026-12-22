@@ -34,6 +34,26 @@ PROFILE_FIELDS = {
         "video_model": ("GROK_VIDEO_MODEL", "X v1.5"),
         "api_key": ("GROK_API_KEY", ""),
     },
+    "seedance_image": {
+        "base_url": ("SEEDANCE_IMAGE_BASE_URL", "https://zexapi.com"),
+        "model": ("SEEDANCE_IMAGE_MODEL", "gpt-image-2-4K"),
+        "api_key": ("SEEDANCE_IMAGE_API_KEY", ""),
+    },
+    "seedance_video": {
+        "base_url": ("SEEDANCE_VIDEO_BASE_URL", "https://notoken.pro"),
+        "model": ("SEEDANCE_VIDEO_MODEL", "seedance-2.0-mini"),
+        "api_key": ("SEEDANCE_VIDEO_API_KEY", ""),
+    },
+    "minimax_image": {
+        "base_url": ("MINIMAX_IMAGE_BASE_URL", "https://zexapi.com"),
+        "model": ("MINIMAX_IMAGE_MODEL", "gpt-image-2.5"),
+        "api_key": ("MINIMAX_IMAGE_API_KEY", ""),
+    },
+    "minimax_video": {
+        "base_url": ("MINIMAX_VIDEO_BASE_URL", "https://zexapi.com"),
+        "model": ("MINIMAX_VIDEO_MODEL", "minimax-h3"),
+        "api_key": ("MINIMAX_VIDEO_API_KEY", ""),
+    },
 }
 
 _LEGACY_KEY_FALLBACKS = {
@@ -43,6 +63,12 @@ _LEGACY_KEY_FALLBACKS = {
         "GEMINI_API_KEY",
     ),
     ("text", "api_key"): ("DEEPSEEK_API_KEY", "MODELMESH_API_KEY", "GEMINI_API_KEY"),
+    ("seedance_image", "base_url"): ("OTU_BASE_URL",),
+    ("seedance_image", "model"): ("IMAGE_MODEL",),
+    ("seedance_image", "api_key"): ("OTU_API_KEY",),
+    ("seedance_video", "base_url"): ("SEEDANCE_BASE_URL",),
+    ("seedance_video", "model"): ("SEEDANCE_MODEL",),
+    ("seedance_video", "api_key"): ("NOTOKEN_API_KEY",),
 }
 
 

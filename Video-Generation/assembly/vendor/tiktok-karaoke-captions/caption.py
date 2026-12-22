@@ -2,7 +2,7 @@
 """TikTok-style karaoke captions for any video — Whisper + ffmpeg, fully local.
 
 What it does:
-  1. Transcribes the video's audio with mlx-whisper (Apple Silicon native).
+  1. Transcribes locally with faster-whisper (Linux/Windows) or mlx-whisper (macOS).
   2. (Optional) Aligns Whisper's word-level timestamps to a known script so
      the caption text comes from your script verbatim — zero typos.
   3. Splits captions into 1–3 word "chunks" at sentence/comma boundaries.
@@ -163,7 +163,7 @@ def transcribe_json(audio: Path, out_dir: Path, out_stem: str,
                     model_key: str, language: str,
                     bias_prompt: str | None) -> dict:
     """Run the platform-local Whisper backend with word timestamps."""
-    if sys.platform == "win32":
+    if sys.platform != "darwin":
         from faster_whisper import WhisperModel
 
         model_name = "large-v3" if model_key == "large" else model_key
@@ -173,11 +173,12 @@ def transcribe_json(audio: Path, out_dir: Path, out_stem: str,
             "float16" if device == "cuda" else "int8",
         )
         print(f"   model: {model_name} (faster-whisper) | language: {language}")
+        cache_root = Path(os.environ.get("VIDEO_ASSEMBLY_CAPTION_CACHE_ROOT") or os.environ.get("HF_HOME") or SCRIPT_ROOT / "models")
         model = WhisperModel(
-            model_name,
+            str(cache_root / f"faster-whisper-{model_name}"),
             device=device,
             compute_type=compute_type,
-            download_root=os.environ.get("HF_HOME") or None,
+            local_files_only=True,
         )
         segments, _info = model.transcribe(
             str(audio),
@@ -187,6 +188,7 @@ def transcribe_json(audio: Path, out_dir: Path, out_stem: str,
             vad_filter=True,
         )
         payload = {
+            "language": _info.language,
             "segments": [
                 {
                     "start": float(segment.start),
@@ -608,7 +610,7 @@ def write_ass_tiktok(chunks: list[list[dict]], out: Path,
                      font_name: str = CAPTION_FONT_NAME_DEFAULT,
                      fontsize_ratio: float = 0.04,
                      highlight_bgr: str = "&H0000FFFF&",
-                     position_y_ratio: float = 0.58) -> None:
+                     position_y_ratio: float = 0.70) -> None:
     """Write TikTok-style karaoke ASS captions with per-word color highlighting.
 
     For each chunk we emit N Dialogue events (N = words in chunk). Each event
@@ -932,11 +934,13 @@ def main() -> int:
         whisper_json: dict = {"segments": []}
         broken, reason = True, "no backend run yet"
         tried_labels: list[str] = []
+        transcription_succeeded = False
         for label, runner in chain:
             print(f"   → {label}")
             tried_labels.append(label)
             try:
                 words, whisper_json = runner()
+                transcription_succeeded = True
             except Exception as e:
                 print(f"     {label} raised: {e}")
                 continue
@@ -945,6 +949,9 @@ def main() -> int:
                 print(f"     ✅ {len(words)} words")
                 break
             print(f"     ⚠️  broken — {reason}")
+
+        if not transcription_succeeded:
+            raise RuntimeError("本地 Whisper 转写失败，请检查已安装的转写组件和本地模型")
 
         if broken:
             print(f"⚠️  every backend tried ({' → '.join(tried_labels)}) "

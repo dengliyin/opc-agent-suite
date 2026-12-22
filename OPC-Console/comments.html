@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>评论管理 · OPC 控制台</title>
+<style>
+:root{color-scheme:dark;--line:#29313b;--muted:#9baabb;--blue:#89b9ff;--green:#6cd9a8}
+*{box-sizing:border-box}body{margin:0;background:#0c1016;color:#f3f5f7;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:1296px;margin:auto;padding:14px 32px 12px}a{color:var(--muted);text-decoration:none}a:hover{color:white}
+header,.row,footer,.meta{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{margin:8px 0 14px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-.03em}h2{font-size:17px}
+small,.muted,time{color:var(--muted);font-size:13px}small{display:block}
+.layout{display:grid;grid-template-columns:minmax(0,42fr) minmax(0,58fr);gap:20px;align-items:start}
+aside,section{display:flex;flex-direction:column;height:clamp(520px,calc(100dvh - 120px),804px);background:#141a22;border:1px solid var(--line);border-radius:16px;overflow:hidden}
+aside{padding:18px}
+input,select,button{border-radius:8px;border:1px solid #364252;font:inherit;background:#0d1219;color:inherit;padding:8px 12px;min-width:0}
+button{cursor:pointer;background:#212b38;white-space:nowrap}button:hover:enabled{border-color:var(--blue)}button:disabled{opacity:.45;cursor:default}
+input[type=search]{width:100%}input[type=checkbox]{accent-color:var(--blue);width:16px;height:16px;margin:0;flex-shrink:0}
+label{display:flex;align-items:center;gap:10px;cursor:pointer;padding:9px 4px}
+label:has(:checked){color:var(--blue)}label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#profiles,#list{flex:1;min-height:0;overflow:auto}
+#profiles{border-block:1px solid var(--line)}
+section>footer{border-top:1px solid var(--line)}
+#profiles label:hover{background:#202b39}#windowSearch{margin-top:14px}
+#sync{background:#8cbcff;color:#091b35;border:none;font-weight:650;flex:1;padding:11px}
+#refresh{background:none;border:0;color:var(--blue);padding:0}
+.actions{margin:16px 0 10px}#report{max-height:min(140px,18%);overflow:auto;overflow-wrap:anywhere;font-size:13px;color:var(--green)}
+#report:not(:empty){margin-top:12px}.error{color:#ffc185}
+.tools{padding:18px 22px;border-bottom:1px solid var(--line)}.tools .row+.row{margin-top:14px;flex-wrap:wrap}
+#account{flex:1 1 auto;max-width:100%}#search{flex:1 1 200px}#last{font-size:12px;color:var(--muted);text-align:right}
+article{border-bottom:1px solid var(--line);padding:18px 22px;overflow-wrap:anywhere}
+#list article{line-height:1;padding-block:10px}
+#list p{margin-block:5px}
+#list article>small+small{margin-top:3px}
+.meta{justify-content:start;flex-wrap:wrap;font-size:13px;gap:4px 12px}
+.meta b{color:var(--blue)}.meta time{margin-left:auto;font-size:12px}
+article p{font-size:16px;margin:7px 0;white-space:pre-wrap}article small{overflow-wrap:anywhere}
+.review{margin-top:8px;border:1px solid var(--line);border-radius:10px;background:#0f151d;padding:9px 15px}
+.review .row{flex-wrap:wrap;gap:5px 12px}.review b{color:var(--green)}.review .delete{color:#ff9797}.review .reviewFlag{color:#ffc185}
+.review p{font-size:15px;user-select:all}.review small:last-child{margin-top:5px}
+#filter{max-width:100%}#reviewNote{margin-top:10px}
+#preview,#confirm{background:#8cbcff;color:#091b35;font-weight:650}
+#scope,#actionError:not(:empty){margin-top:10px}nav a:last-child{color:var(--blue)}
+.outcome{border-radius:6px;padding:2px 8px;font-weight:600;background:#382d21;color:#ffc185}
+.outcome.replied{background:#13382d;color:var(--green)}.outcome.deleted{background:#40272d;color:#ffabb1}
+.outcome.ignored{background:#27303b;color:#c0cbd8}
+dialog{width:min(760px,94vw);padding:0;background:#141a22;color:inherit;border:1px solid #425166;border-radius:16px}
+dialog::backdrop{background:#000b}dialog .tools{padding:18px 20px}
+#plan{max-height:48vh;overflow:auto}#plan article{padding:12px 20px}
+#plan strong{color:var(--green)}#plan .danger{color:#ff9797}#plan p{font-size:14px}
+#plan .draft{border-left:2px solid var(--green);padding-left:10px;color:#c4f5de}
+dialog footer{display:block;padding:12px 20px}dialog footer .row{justify-content:flex-end;flex-wrap:wrap}
+footer{padding:14px 22px}.empty{padding:68px 22px;text-align:center;color:var(--muted)}
+@media(max-width:830px){main{padding:18px 14px}.layout{display:block}aside{margin-bottom:14px}header{flex-wrap:wrap}.meta time{margin-left:0}.tools,article,footer{padding:14px}.tools .row{flex-wrap:wrap}#account{max-width:100%;width:100%}}
+</style>
+<main>
+<nav class="row"><a href="/">← 返回控制台</a><a href="/comments/logs">执行日志 →</a></nav>
+<header><h1>评论管理</h1><span id="summary" class="muted"></span></header>
+<div class="layout">
+<aside>
+<div class="row"><h2>比特浏览器窗口</h2><button id="refresh">刷新窗口</button></div>
+<input type="search" id="windowSearch" aria-label="查找窗口" placeholder="输入窗口号或名称">
+<label><input type="checkbox" id="all">全选当前列表 <span id="count" class="muted"></span></label>
+<div id="profiles"><small>正在读取窗口…</small></div>
+<div class="row actions"><button id="sync" disabled>采集评论</button><button id="stop" hidden>停止后续</button></div>
+<small>逐个采集主评论，保存完整后自动关闭所选窗口，包括原本已打开的窗口。采集失败或未完成时保留窗口。</small>
+<div id="report" role="status"></div>
+</aside>
+<section>
+<div class="tools">
+<div class="row"><h2>评论记录</h2><span id="last"></span></div>
+<div class="row"><select id="account" aria-label="筛选账号"><option value="">全部账号</option></select>
+<input type="search" id="search" aria-label="搜索评论" placeholder="搜索评论、留言人或视频标题"></div>
+<div class="row"><select id="filter" aria-label="筛选处理建议"></select><button id="preview" disabled>一键执行</button></div>
+<small id="scope"></small>
+<small id="actionError" class="error" role="alert"></small>
+<small id="reviewNote" hidden></small>
+</div>
+<div id="list"></div>
+<footer><button id="prev">上一页</button><span id="pages" class="muted"></span><button id="next">下一页</button></footer>
+</section>
+</div>
+</main>
+<dialog id="approval" aria-labelledby="planTitle">
+<div class="tools">
+<h2 id="planTitle">确认执行 TikTok 评论操作</h2>
+<p id="totals"></p>
+<small class="error">将公开发送下列回复，删除操作不可撤销。每个窗口处理后会自动关闭，包括原本已打开的窗口。</small>
+</div>
+<div id="plan"></div>
+<footer>
+<label><input type="checkbox" id="ack">我已核对账号、评论和操作，确认执行这份清单</label>
+<div class="row"><button id="cancel" autofocus>取消</button><button id="confirm" disabled>确认执行</button></div>
+</footer>
+</dialog>
+<script>
+const $=id=>document.getElementById(id);
+const date=seconds=>new Date(seconds*1000).toLocaleString('zh-CN',{hour12:false});
+const label=p=>'#'+p.seq+' · '+p.name;
+let profiles=[],accounts={},rows=[],page=1,running=false,stop=false;
+const selected=new Set(), size=25;
+let filtered=[],token='',busy=false,batch={},timer;
+const actions={unhandled:'待处理',all:'全部评论',reply:'建议回复',delete:'建议删除',replied:'已回复',deleted:'已删除',ignored:'已忽略',skipped:'未提交',uncertain:'待核实',review:'人工复核',pending:'待生成'};
+function kind(r){
+  const e=r.execution;
+  if(e?.state==='done')return e.action==='reply'?'replied':'deleted';
+  return e?.state||r.suggestion?.action||'pending';
+}
+function add(parent,tag,text,cls=''){
+  const el=document.createElement(tag);el.textContent=text;el.className=cls;parent.append(el);return el;
+}
+async function api(path,body){
+  const r=await fetch('/api/comments'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});
+  const data=await r.json();if(!r.ok)throw Error(data.error||'请求失败');return data;
+}
+function visible(){
+  const q=$('windowSearch').value.trim().toLowerCase();
+  return profiles.filter(p=>label(p).toLowerCase().includes(q));
+}
+function controls(){
+  const group=visible(),n=group.filter(p=>selected.has(p.id)).length;
+  const locked=running||busy||batch.running;
+  $('all').checked=n>0&&n===group.length;$('all').indeterminate=n>0&&n<group.length;
+  $('count').textContent=group.length+' 个';$('all').disabled=locked||!group.length;
+  $('refresh').disabled=locked;$('sync').disabled=locked||!selected.size;
+  const nReady=eligible().length;
+  $('preview').disabled=locked||!nReady;
+  $('preview').textContent='一键执行（'+nReady+'）';
+  $('scope').textContent=(selected.size?'仅勾选的 '+selected.size+' 个窗口':'全部窗口')+' · 当前筛选的所有页。先预览，确认后才执行。';
+  if(!running)$('sync').textContent=selected.size?'采集选中窗口（'+selected.size+'）':'采集评论';
+}
+function drawProfiles(){
+  const box=$('profiles');box.replaceChildren();
+  for(const p of visible()){
+    const line=add(box,'label',''),cb=add(line,'input','');
+    cb.type='checkbox';cb.checked=selected.has(p.id);cb.disabled=running||busy||batch.running;
+    cb.onchange=()=>{if(cb.checked)selected.add(p.id);else selected.delete(p.id);controls()};
+    add(line,'span',label(p)).title=label(p);
+  }
+  if(!box.children.length)add(box,'small','没有匹配的 TikTok 窗口');
+  controls();
+}
+async function loadProfiles(){
+  $('refresh').disabled=true;$('sync').disabled=true;
+  try{
+    profiles=(await api('/profiles')).profiles.sort((a,b)=>a.seq-b.seq);
+    for(const id of selected)if(!profiles.some(p=>p.id===id))selected.delete(id);
+    drawProfiles();
+  }catch(e){$('profiles').replaceChildren();add($('profiles'),'p','请检查比特浏览器连接。'+e.message,'error');profiles=[];selected.clear();controls()}
+}
+function showSuggestion(card,s){
+  if(!s){add(card,'small','待生成建议 · 在 Codex 中使用 $tiktok-comment-review');return}
+  const box=add(card,'div','','review'),line=add(box,'div','','row');
+  add(line,'b',actions[s.action],s.action==='review'?'reviewFlag':s.action);
+  add(line,'small',s.product?s.product+' · '+s.product_name:'产品待核实').title='生成于 '+date(s.generated_at);
+  if(s.action==='reply'){
+    add(box,'p',s.reply).dir='auto';
+    add(box,'small','回复译文 · '+s.reply_zh);
+  }
+  add(box,'small','理由 · '+s.reason);
+}
+function render(){
+  const q=$('search').value.trim().toLowerCase(),owner=$('account').value;
+  const matches=rows.filter(r=>(!owner||r.owner===owner)&&[r.body,r.author,r.caption].some(x=>x.toLowerCase().includes(q)));
+  const choice=$('filter').value||'unhandled';
+  const byStatus=key=>key==='all'?matches:matches.filter(r=>key==='unhandled'
+    ?!['done','ignored'].includes(r.execution?.state):kind(r)===key);
+  $('filter').replaceChildren(...Object.entries(actions).map(([key,text])=>{
+    const count=byStatus(key).length;
+    return new Option(text+'（'+count+'）',key,false,key===choice);
+  }));
+  const found=byStatus(choice);
+  filtered=found;
+  controls();
+  const pages=Math.max(1,Math.ceil(found.length/size));page=Math.min(page,pages);
+  const account=accounts[owner]||Object.values(accounts).sort((a,b)=>b.synced_at-a.synced_at)[0];
+  $('last').textContent=account?(account.complete?'上次采集 ':'上次仅采集部分 ')+date(account.synced_at):'';
+  $('pages').textContent=found.length+' 条 · '+page+' / '+pages+' 页';
+  $('prev').disabled=page===1;$('next').disabled=page===pages;
+  const list=$('list');list.replaceChildren();
+  if(!found.length){
+    const empty=choice==='unhandled'&&!q?'暂无待处理评论，切换到「全部评论」可查看历史记录。':'没有匹配的评论';
+    add(list,'div',rows.length?empty:account?'暂未采集到评论':'选择窗口并点击「采集评论」后，记录会显示在这里。','empty');
+  }
+  for(const r of found.slice((page-1)*size,page*size)){
+    const a=accounts[r.owner],card=add(list,'article',''),meta=add(card,'div','','meta');
+    add(meta,'b',r.author?'@'+r.author:'匿名用户');
+    add(meta,'span','→  @'+a.handle+' · #'+a.seq,'muted').title=a.name;
+    const e=r.execution;
+    if(e)add(meta,'span',actions[kind(r)],'outcome '+kind(r)).title=date(e.updated_at);
+    if(r.replies)add(meta,'span',r.replies+' 条回复','muted');
+    add(meta,'time',date(r.created_at));
+    add(card,'p',r.body||'［非文字评论］').dir='auto';
+    if(r.suggestion)add(card,'small','评论译文 · '+r.suggestion.translation);
+    add(card,'small','视频 · '+(r.caption||'无标题')).title=r.caption;
+    if(e?.state==='ignored'){
+      add(card,'small',e.detail+' · '+date(e.updated_at),'review');
+    }else if(e?.state==='done'){
+      const box=add(card,'div','','review');
+      add(box,'small',(e.action==='reply'?'回复时间':'删除时间')+' · '+date(e.updated_at));
+      if(e.action==='reply'){
+        add(box,'p',e.reply).dir='auto';
+        if(e.reply===r.suggestion?.reply&&r.suggestion.reply_zh)add(box,'small','回复译文 · '+r.suggestion.reply_zh);
+      }
+    }else{
+      showSuggestion(card,r.suggestion);
+      if(e){
+        add(card,'small',e.detail+' · '+date(e.updated_at),'error');
+        if(e.state==='uncertain'&&e.reply&&e.reply!==r.suggestion?.reply)add(card,'small','本次提交文案 · '+e.reply);
+      }
+    }
+  }
+}
+function eligible(){
+  return filtered.filter(r=>(!selected.size||selected.has(accounts[r.owner].profile_id))&&
+    ['reply','delete'].includes(r.suggestion?.action)&&(!r.execution||r.execution.state==='skipped'));
+}
+function showPlan(data){
+  const items=data.items,deletes=items.filter(x=>x.action==='delete').length;
+  const windows=new Set(items.map(x=>x.seq)).size;
+  $('totals').textContent=windows+' 个窗口 · 回复 '+(items.length-deletes)+' 条 · 删除 '+deletes+' 条';
+  $('plan').replaceChildren();
+  for(const x of items){
+    const card=add($('plan'),'article',''),del=x.action==='delete';
+    add(card,'strong',(del?'删除':'回复')+' · #'+x.seq+' @'+x.handle+' → @'+x.author,del?'danger':'');
+    add(card,'small',date(x.created_at)+' · '+x.caption);
+    add(card,'p',x.body||'［非文字评论］').dir='auto';
+    add(card,'small',x.suggestion.translation);
+    if(!del){
+      add(card,'p',x.reply,'draft').dir='auto';
+      add(card,'small',x.suggestion.reply_zh);
+    }
+    add(card,'small',x.suggestion.reason);
+  }
+  token=data.token;$('ack').checked=false;$('confirm').disabled=true;
+  $('confirm').textContent='确认执行 '+items.length+' 条';
+  $('approval').showModal();$('plan').scrollTop=0;
+}
+$('preview').onclick=async()=>{
+  if(running||busy||batch.running)return;
+  busy=true;controls();$('actionError').textContent='';
+  try{showPlan(await api('/preview',{keys:eligible().map(r=>r.owner+':'+r.cid)}))}
+  catch(e){$('actionError').textContent=e.message}
+  finally{busy=false;controls()}
+};
+$('ack').onchange=()=>{$('confirm').disabled=!$('ack').checked};
+$('cancel').onclick=()=>$('approval').close();
+$('approval').onclose=()=>{token=''};
+$('confirm').onclick=async()=>{
+  if(!token||!$('ack').checked||busy)return;
+  const approved=token;token='';busy=true;$('confirm').disabled=true;
+  $('approval').close();controls();
+  try{
+    await api('/execute',{confirmed:true,token:approved});
+    await historyData();
+  }catch(e){$('actionError').textContent=e.message+'。请刷新核对执行记录，勿重复提交。'}
+  finally{busy=false;drawProfiles()}
+};
+async function historyData(){
+  try{
+    const data=await api(''),owner=$('account').value;
+    accounts=Object.fromEntries(data.accounts.map(a=>[a.owner,a]));rows=data.comments;
+    const wasRunning=batch.running;
+    batch=data.batch||{};
+    if(wasRunning!==batch.running)drawProfiles();
+    clearTimeout(timer);
+    if(batch.running)timer=setTimeout(historyData,2500);
+    $('reviewNote').hidden=!data.review_error;
+    $('reviewNote').textContent=data.review_error||'';
+    $('account').replaceChildren(new Option('全部账号',''));
+    for(const a of data.accounts.sort((a,b)=>a.seq-b.seq))$('account').add(new Option(label(a),a.owner));
+    if(accounts[owner])$('account').value=owner;
+    $('summary').textContent=data.accounts.length+' 个已采集账号　·　'+rows.length+' 条评论　·　已回复 '+
+      rows.filter(r=>kind(r)==='replied').length+'　·　已删除 '+rows.filter(r=>kind(r)==='deleted').length+
+      '　·　已忽略 '+rows.filter(r=>kind(r)==='ignored').length;
+    render();
+  }catch(e){add($('report'),'div','历史记录读取失败，'+e.message,'error');if(batch.running)timer=setTimeout(historyData,5000)}
+}
+$('sync').onclick=async()=>{
+  if(running)return;
+  const batch=profiles.filter(p=>selected.has(p.id));
+  running=true;stop=false;$('stop').hidden=batch.length<2;$('report').replaceChildren();drawProfiles();
+  try{
+    for(const [i,p] of batch.entries()){
+      if(stop)break;
+      $('sync').textContent='采集中 '+(i+1)+' / '+batch.length+' · #'+p.seq;
+      try{
+        const r=await api('/sync',{profile_id:p.id});
+        const status=r.browser_closed?'窗口已关闭':r.close_error||'仅采集部分，已保留窗口';
+        add($('report'),'div','#'+p.seq+' @'+r.handle+' 读取 '+r.received+'，新增 '+r.added+' · '+status,r.browser_closed?'':'error');
+        await historyData();
+      }catch(e){add($('report'),'div','#'+p.seq+' '+e.message,'error')}
+      $('report').scrollTop=$('report').scrollHeight;
+    }
+  }finally{running=false;$('stop').hidden=true;drawProfiles()}
+};
+$('stop').onclick=()=>{stop=true;$('stop').hidden=true;add($('report'),'div','当前窗口完成后停止')};
+$('all').onchange=()=>{for(const p of visible())if($('all').checked)selected.add(p.id);else selected.delete(p.id);drawProfiles()};
+$('windowSearch').oninput=drawProfiles;$('refresh').onclick=loadProfiles;
+function showPage(number){page=number;$('list').scrollTop=0;render()}
+$('search').oninput=$('account').onchange=$('filter').onchange=()=>showPage(1);
+$('prev').onclick=()=>showPage(page-1);$('next').onclick=()=>showPage(page+1);
+historyData();loadProfiles();
+</script>
+</html>

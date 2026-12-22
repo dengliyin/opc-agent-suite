@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const API_ROOT = '/assembly/api';
 
-let state = { report: null, job: null, checks: [], outputs: [], app_root: '' };
+let state = { report: null, job: null, checks: [], caption_runtime: null, outputs: [], app_root: '' };
 let activeStatus = 'missing';
 let selected = new Set();
 let cleanupSelected = new Set();
@@ -104,6 +104,7 @@ function renderChecks() {
   const allReady = state.checks.length > 0 && state.checks.every((item) => item.ok);
   $('runtimeBadge').textContent = allReady ? '离线环境就绪' : '离线依赖缺失';
   $('runtimeBadge').className = `badge ${allReady ? 'ok' : 'error'}`;
+  $('runtimeBadge').title = '基础拼接环境；逐词字幕状态见左侧可选字幕';
   $('runtimeChecks').innerHTML = state.checks.map((item) => `
     <div class="checkRow ${item.ok ? '' : 'fail'}" title="${escapeHtml(item.path)}">
       <i class="checkDot"></i>
@@ -111,6 +112,22 @@ function renderChecks() {
       <code>${item.ok ? '就绪' : '缺失'}</code>
     </div>
   `).join('');
+  renderCaptionRuntime();
+}
+
+function renderCaptionRuntime() {
+  const runtime = state.caption_runtime || {};
+  const ready = runtime.ok === true;
+  const detail = runtime.detail || '正在检查逐词字幕运行环境';
+  $('captionRuntimeCheck').classList.toggle('fail', !ready);
+  $('captionRuntimeState').textContent = ready ? '就绪' : '缺项';
+  $('captionRuntimeDetail').textContent = detail;
+  $('confirmCaptionRuntime').textContent = ready ? detail : `${detail}，可选择“不生成字幕”继续拼接。`;
+  const karaoke = document.querySelector('input[name="captionMode"][value="karaoke"]');
+  karaoke.disabled = !ready;
+  $('karaokeCaptionOption').classList.toggle('disabled', !ready);
+  if (!ready && karaoke.checked) setCheckedValue('captionMode', 'none');
+  updateCaptionMode();
 }
 
 function renderCounts() {
@@ -317,7 +334,7 @@ function openConfirmModal() {
   $('confirmCount').textContent = selected.size;
   $('confirmOutputPath').textContent = state.report?.output_root || '';
   setCheckedValue('captionMode', selectedCaptionMode());
-  updateCaptionMode();
+  renderCaptionRuntime();
   $('confirmRunBtn').disabled = false;
   $('confirmModal').hidden = false;
   $('confirmRunBtn').focus();

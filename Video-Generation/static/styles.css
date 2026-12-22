@@ -880,6 +880,15 @@ td.running-cell {
   gap: 4px;
 }
 
+.batch-source-reference-toggle {
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  box-shadow: 3px 3px 0 rgba(16, 16, 16, 0.13);
+  font-weight: 820;
+  white-space: nowrap;
+}
+
 .asset-link {
   color: var(--blue);
   text-decoration: none;

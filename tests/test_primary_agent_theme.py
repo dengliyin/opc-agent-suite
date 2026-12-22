@@ -26,6 +26,7 @@ def test_static_primary_agents_use_shared_theme_and_console_navigation() -> None
         "Video-Generation/static/assembly/index.html",
         "Hybrid-Audio-Generation/static/index.html",
         "Hybrid-Video-Mixer/static/index.html",
+        "Video-Generation/static/seedance.html",
     )
     for page in pages:
         html = read(page)

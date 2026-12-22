@@ -12,6 +12,30 @@ from typing import Any, Callable
 
 ACTIVE_STATUSES = ("pending", "running")
 RETRYABLE_STATUSES = ("failed", "needs_review")
+REEL_PLATFORMS = ("facebook", "instagram")
+
+
+def require_tiktok_platform(platform: Any) -> None:
+    if platform != "tiktok":
+        raise ValueError(f"不支持的发布平台：{platform}")
+
+
+def require_video_platform(platform: Any) -> None:
+    if platform not in REEL_PLATFORMS:
+        require_tiktok_platform(platform)
+
+
+def _validate_queue_target(task: dict[str, Any]) -> None:
+    platform = task.get("platform", "tiktok")
+    content_type = task.get("content_type") or "video"
+    if content_type == "photo":
+        require_tiktok_platform(platform)
+    elif content_type == "video":
+        require_video_platform(platform)
+    else:
+        raise ValueError("不支持的内容类型")
+    if platform in REEL_PLATFORMS and not str(task.get("profile_id") or "").strip():
+        raise ValueError(f"请选择发布 {platform.title()} Reel 的比特浏览器窗口")
 
 
 def now_text() -> str:
@@ -51,6 +75,9 @@ class PublishQueue:
                 CREATE TABLE IF NOT EXISTS queue_tasks (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     batch_id TEXT NOT NULL,
+                    platform TEXT NOT NULL DEFAULT 'tiktok',
+                    facebook_page_key TEXT NOT NULL DEFAULT '',
+                    facebook_page_name TEXT NOT NULL DEFAULT '',
                     position INTEGER NOT NULL,
                     status TEXT NOT NULL,
                     video_path TEXT NOT NULL,
@@ -70,7 +97,11 @@ class PublishQueue:
                     started_at TEXT NOT NULL DEFAULT '',
                     completed_at TEXT NOT NULL DEFAULT '',
                     error TEXT NOT NULL DEFAULT '',
-                    result_url TEXT NOT NULL DEFAULT ''
+                    result_url TEXT NOT NULL DEFAULT '',
+                    skipped_hashtags TEXT NOT NULL DEFAULT '[]',
+                    content_type TEXT NOT NULL DEFAULT 'video',
+                    photo_paths TEXT NOT NULL DEFAULT '[]',
+                    photo_title TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -83,6 +114,16 @@ class PublishQueue:
                 connection.execute(
                     "ALTER TABLE queue_tasks ADD COLUMN attach_product INTEGER NOT NULL DEFAULT 1"
                 )
+            if "skipped_hashtags" not in columns:
+                connection.execute(
+                    "ALTER TABLE queue_tasks ADD COLUMN skipped_hashtags TEXT NOT NULL DEFAULT '[]'"
+                )
+            for column, default in (
+                ("platform", "tiktok"), ("content_type", "video"), ("photo_paths", "[]"), ("photo_title", ""),
+                ("facebook_page_key", ""), ("facebook_page_name", ""),
+            ):
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE queue_tasks ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS queue_meta (
@@ -97,7 +138,7 @@ class PublishQueue:
             connection.execute("INSERT OR IGNORE INTO queue_meta(key, value) VALUES('scheduled_at', '0')")
             interrupted = connection.execute(
                 "UPDATE queue_tasks SET status='needs_review', completed_at=?, error=? WHERE status='running'",
-                (now_text(), "服务在发布过程中重启，请先确认 TikTok 是否已经发布，再决定是否重试。"),
+                (now_text(), "服务在发布过程中重启，请先在目标平台确认是否已经发布，再决定是否重试。"),
             ).rowcount
             if interrupted:
                 self._set_meta(connection, "paused", "1")
@@ -124,13 +165,30 @@ class PublishQueue:
             (key, value),
         )
 
-    def _resolve_video_path(self, value: str) -> str:
-        if not self.video_path_resolver:
+    def _resolve_content_path(self, content_type: str, value: str) -> str:
+        if content_type != "video" or not self.video_path_resolver:
             return value
         try:
             return str(self.video_path_resolver(value))
         except Exception:
             return value
+
+    @staticmethod
+    def _reject_existing_task(content_type: str, content_path: str, status: str | None) -> None:
+        if not status:
+            return
+        name = Path(content_path).name
+        label = "图文" if content_type == "photo" else "视频"
+        if status == "needs_review":
+            raise ValueError(f"{label}发布结果待核对，不能再次入队：{name}")
+        if status == "published":
+            raise ValueError(f"{label}已发布，不能重复入队：{name}")
+        raise ValueError(f"{label}已在队列中：{name}")
+
+    def _stage_reels(self, connection: sqlite3.Connection) -> None:
+        if float(self._get_meta(connection, "scheduled_at", "0")):
+            raise ValueError("请先取消当前预约，再添加或重试 Reel 任务")
+        self._set_meta(connection, "paused", "1")
 
     def enqueue(self, tasks: list[dict[str, Any]]) -> list[int]:
         if not tasks:
@@ -140,24 +198,37 @@ class PublishQueue:
         inserted: list[int] = []
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            has_reel = any(task.get("platform") in REEL_PLATFORMS for task in tasks)
+            if has_reel:
+                self._stage_reels(connection)
             next_position = int(connection.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM queue_tasks").fetchone()[0])
-            active_paths = {
-                self._resolve_video_path(str(row[0]))
+            occupied_paths = {
+                (row["platform"], row["content_type"], self._resolve_content_path(row["content_type"], row["video_path"])): row["status"]
                 for row in connection.execute(
-                    "SELECT video_path FROM queue_tasks WHERE status IN ('pending', 'running')"
-                ).fetchall()
+                    """
+                    SELECT platform, content_type, video_path, status FROM queue_tasks
+                    WHERE status IN ('pending', 'running')
+                       OR ((content_type='photo' OR (? AND platform IN ('facebook', 'instagram'))) AND status IN ('needs_review', 'published'))
+                    """,
+                    (has_reel,),
+                )
             }
             for task in tasks:
-                video_path = self._resolve_video_path(str(task.get("video_path", "")).strip())
-                if video_path in active_paths:
-                    raise ValueError(f"视频已在队列中：{Path(video_path).name}")
+                platform = task.get("platform", "tiktok")
+                _validate_queue_target(task)
+                content_type = str(task.get("content_type") or "video")
+                video_path = self._resolve_content_path(content_type, str(task.get("video_path", "")).strip())
+                identity = (platform, content_type, video_path)
+                self._reject_existing_task(content_type, video_path, occupied_paths.get(identity))
+                photo_paths = (task.get("photo_paths") or []) if content_type == "photo" else []
+                photo_title = str(task.get("photo_title") or "").strip() if content_type == "photo" else ""
                 cursor = connection.execute(
                     """
                     INSERT INTO queue_tasks (
                         batch_id, position, status, video_path, video_name, product_code, country,
                         profile_id, profile_name, caption, product_id, product_short_name,
-                        attach_product, ai_generated, visibility, created_at
-                    ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        attach_product, ai_generated, visibility, created_at, content_type, photo_paths, photo_title, platform
+                    ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         batch_id,
@@ -169,16 +240,20 @@ class PublishQueue:
                         str(task.get("profile_id", "")).strip(),
                         str(task.get("profile_name", "")).strip(),
                         str(task.get("caption", "")).strip(),
-                        str(task.get("product_id", "")).strip(),
-                        str(task.get("product_short_name", "")).strip(),
-                        1 if task.get("attach_product", True) else 0,
+                        str(task.get("product_id", "")).strip() if platform == "tiktok" else "",
+                        str(task.get("product_short_name", "")).strip() if platform == "tiktok" else "",
+                        1 if platform == "tiktok" and task.get("attach_product", True) else 0,
                         1 if task.get("ai_generated", True) else 0,
                         str(task.get("visibility", "public")).strip() or "public",
                         created_at,
+                        content_type,
+                        json.dumps(photo_paths, ensure_ascii=False),
+                        photo_title,
+                        platform,
                     ),
                 )
                 inserted.append(int(cursor.lastrowid))
-                active_paths.add(video_path)
+                occupied_paths[identity] = "pending"
                 next_position += 1
             self._set_meta(connection, "paused", "1")
         self._wake_event.set()
@@ -194,9 +269,11 @@ class PublishQueue:
         counts: dict[str, int] = {}
         for row in rows:
             if row.get("status") in (*ACTIVE_STATUSES, *RETRYABLE_STATUSES):
-                row["video_path"] = self._resolve_video_path(str(row.get("video_path", "")))
+                row["video_path"] = self._resolve_content_path(row["content_type"], row["video_path"])
             row["ai_generated"] = bool(row.get("ai_generated"))
             row["attach_product"] = bool(row.get("attach_product"))
+            row["skipped_hashtags"] = json.loads(row["skipped_hashtags"])
+            row["photo_paths"] = json.loads(row["photo_paths"])
             counts[row["status"]] = counts.get(row["status"], 0) + 1
         return {
             "tasks": rows,
@@ -267,12 +344,38 @@ class PublishQueue:
                     (now_text(), task_id),
                 )
             elif action == "retry" and status in RETRYABLE_STATUSES:
+                _validate_queue_target(dict(row))
+                if row["platform"] in REEL_PLATFORMS:
+                    if status == "needs_review":
+                        raise ValueError(f"{row['platform'].title()} Reel 提交结果待核对，不能直接重试，请先在发布窗口核对。")
+                    self._stage_reels(connection)
+                if row["content_type"] == "photo":
+                    if status == "needs_review":
+                        raise ValueError("图文提交结果待核对，不能直接重试，请先查看 TikTok 发布记录。")
+                    existing = connection.execute(
+                        """
+                        SELECT status FROM queue_tasks WHERE platform=? AND content_type='photo' AND video_path=?
+                        AND status IN ('pending', 'running', 'needs_review', 'published') LIMIT 1
+                        """,
+                        (row["platform"], row["video_path"]),
+                    ).fetchone()
+                    self._reject_existing_task("photo", row["video_path"], existing["status"] if existing else None)
+                else:
+                    retry_path = self._resolve_content_path("video", row["video_path"])
+                    for active in connection.execute(
+                        """SELECT video_path, status FROM queue_tasks WHERE platform=? AND content_type='video'
+                           AND (status IN ('pending', 'running')
+                                OR (platform IN ('facebook', 'instagram') AND status IN ('needs_review', 'published')))""",
+                        (row["platform"],),
+                    ):
+                        if self._resolve_content_path("video", active["video_path"]) == retry_path:
+                            self._reject_existing_task("video", retry_path, active["status"])
                 next_position = int(connection.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM queue_tasks").fetchone()[0])
                 connection.execute(
                     """
                     UPDATE queue_tasks
                     SET status='pending', position=?, started_at='', completed_at='', error='', result_url='',
-                        execution_mode_override='visible'
+                        execution_mode_override='visible', skipped_hashtags='[]'
                     WHERE id=?
                     """,
                     (next_position, task_id),
@@ -303,21 +406,19 @@ class PublishQueue:
 
     def _execute_next(self) -> None:
         with self._connect() as connection:
-            transaction_started = False
+            # Read the pause/schedule flags under the same lock as the claim:
+            # staging a Reel must not race an idle worker into publishing it.
+            connection.execute("BEGIN IMMEDIATE")
             if self._get_meta(connection, "paused", "0") == "1":
                 scheduled_at = float(self._get_meta(connection, "scheduled_at", "0") or 0)
                 if not scheduled_at or scheduled_at > time.time():
                     return
-                connection.execute("BEGIN IMMEDIATE")
-                transaction_started = True
                 self._set_meta(connection, "paused", "0")
                 self._set_meta(connection, "scheduled_at", "0")
             next_run_at = float(self._get_meta(connection, "next_run_at", "0") or 0)
             if next_run_at > time.time():
                 return
             execution_mode = self._get_meta(connection, "execution_mode", "visible")
-            if not transaction_started:
-                connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT * FROM queue_tasks WHERE status='pending' ORDER BY position, id LIMIT 1"
             ).fetchone()
@@ -329,7 +430,8 @@ class PublishQueue:
                 (started_at, row["id"]),
             )
             task = dict(row)
-            task["video_path"] = self._resolve_video_path(str(task.get("video_path", "")))
+            task["video_path"] = self._resolve_content_path(task["content_type"], task["video_path"])
+            task["photo_paths"] = json.loads(task["photo_paths"])
             task["ai_generated"] = bool(task.get("ai_generated"))
             task["attach_product"] = bool(task.get("attach_product"))
             retry_visible = str(task.get("execution_mode_override", "")) == "visible"
@@ -338,20 +440,27 @@ class PublishQueue:
         status = "published"
         error = ""
         result_url = ""
+        skipped_hashtags: list[str] = []
         close_failed = False
         try:
-            if retry_visible and self.profile_closer:
+            _validate_queue_target(task)
+            if task["platform"] == "tiktok" and retry_visible and self.profile_closer:
                 try:
                     self.profile_closer(task)
                 except Exception:
                     pass
             result = self.executor(task)
+            if task["platform"] in REEL_PLATFORMS and (not isinstance(result, dict) or result.get("published") is not True):
+                raise RuntimeError(f"{task['platform'].title()} Reel 发布后没有返回成功状态，请先在发布窗口核对。")
             result_url = str(result.get("url") or result.get("tiktok_upload_url") or "")
+            skipped_hashtags = result.get("skipped_hashtags") or []
         except Exception as exc:
             error = str(exc)
             status = "needs_review" if "发布后没有返回成功状态" in error else "failed"
 
-        if status == "published" and self.profile_closer and self._profile_block_complete(task):
+        # Photo completion means the Post click finished, not that the network request finished.
+        if (status == "published" and task["platform"] == "tiktok" and task["content_type"] == "video"
+                and self.profile_closer and self._profile_block_complete(task)):
             try:
                 self.profile_closer(task)
             except Exception as exc:
@@ -360,8 +469,8 @@ class PublishQueue:
 
         with self._connect() as connection:
             connection.execute(
-                "UPDATE queue_tasks SET status=?, completed_at=?, error=?, result_url=? WHERE id=?",
-                (status, now_text(), error, result_url, task["id"]),
+                "UPDATE queue_tasks SET status=?, completed_at=?, error=?, result_url=?, skipped_hashtags=? WHERE id=?",
+                (status, now_text(), error, result_url, json.dumps(skipped_hashtags, ensure_ascii=False), task["id"]),
             )
             self._set_meta(connection, "next_run_at", str(time.time() + self.interval_seconds))
             if status == "needs_review" or close_failed:
@@ -369,9 +478,12 @@ class PublishQueue:
 
     def _profile_block_complete(self, task: dict[str, Any]) -> bool:
         with self._connect() as connection:
-            if self._get_meta(connection, "paused", "0") == "1":
-                return True
+            paused = self._get_meta(connection, "paused", "0") == "1"
             next_task = connection.execute(
-                "SELECT profile_id FROM queue_tasks WHERE status='pending' ORDER BY position, id LIMIT 1"
+                "SELECT platform, profile_id FROM queue_tasks WHERE status='pending' ORDER BY position, id LIMIT 1"
             ).fetchone()
-        return not next_task or str(next_task["profile_id"]) != str(task.get("profile_id", ""))
+        if not next_task or next_task["profile_id"] != task["profile_id"]:
+            return True
+        if next_task["platform"] in REEL_PLATFORMS:
+            return False
+        return paused or next_task["platform"] != task["platform"]
