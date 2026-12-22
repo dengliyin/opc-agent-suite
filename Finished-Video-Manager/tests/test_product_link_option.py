@@ -68,6 +68,30 @@ class ProductLinkOptionTest(unittest.TestCase):
 
     def test_publish_without_product_link_skips_tiktok_product_step(self) -> None:
         caption = "Caption #one #two #three #four #five"
+        self._check_publish_without_product_link(caption, caption, [])
+
+    def test_publish_accepts_the_actual_caption_after_skipping_unrecognized_tags(self) -> None:
+        caption = "Caption #one #two #three #four #five"
+        cases = [
+            ("Caption #one #three", ["#two", "#four", "#five"]),
+            ("Caption", ["#one", "#two", "#three", "#four", "#five"]),
+        ]
+        for final_caption, skipped in cases:
+            with self.subTest(final_caption=final_caption):
+                self._check_publish_without_product_link(caption, final_caption, skipped)
+
+    def test_publish_stops_when_editor_body_no_longer_matches(self) -> None:
+        caption = "Caption #one #two #three #four #five"
+        self._check_publish_without_product_link(
+            caption,
+            "Caption",
+            ["#one", "#two", "#three", "#four", "#five"],
+            editor_caption="Wrong caption",
+        )
+
+    def _check_publish_without_product_link(
+        self, caption: str, final_caption: str, skipped: list[str], *, editor_caption: str | None = None
+    ) -> None:
         runtime = MagicMock()
         browser = MagicMock()
         context = MagicMock()
@@ -78,7 +102,11 @@ class ProductLinkOptionTest(unittest.TestCase):
 
         with (
             patch("playwright.sync_api.sync_playwright") as sync_playwright,
-            patch.object(web, "prepare_tiktok_upload", return_value={"caption_filled": True}),
+            patch.object(
+                web,
+                "prepare_tiktok_upload",
+                return_value={"caption_filled": True, "caption": final_caption, "skipped_hashtags": skipped},
+            ),
             patch.object(
                 web,
                 "bitbrowser_post",
@@ -87,7 +115,7 @@ class ProductLinkOptionTest(unittest.TestCase):
             patch.object(web, "find_tiktok_upload_page", return_value=page),
             patch.object(web, "dismiss_tiktok_upload_preview_dialog", return_value=False),
             patch.object(web, "visible_tiktok_caption_input", return_value=locator),
-            patch.object(web, "caption_text", return_value=caption),
+            patch.object(web, "caption_text", return_value=final_caption if editor_caption is None else editor_caption),
             patch.object(web, "tiktok_hashtags_are_mentions", return_value=True),
             patch.object(web, "add_tiktok_product_link") as add_product,
             patch.object(web, "set_tiktok_ai_label", return_value=True),
@@ -95,25 +123,28 @@ class ProductLinkOptionTest(unittest.TestCase):
             patch.object(web, "disable_tiktok_music_copyright_check", return_value=True) as disable_music,
             patch.object(web, "disable_tiktok_content_quick_check", return_value=True) as disable_check,
             patch.object(web, "wait_for_tiktok_upload_complete", return_value=True),
-            patch.object(web, "click_tiktok_publish_button", return_value={"url": "/content"}),
+            patch.object(web, "click_tiktok_publish_button", return_value={"url": "/content"}) as click_publish,
             patch.object(web, "append_publish_record", return_value={"status": "published"}) as append_record,
             patch.object(web, "close_confirmed_tiktok_publish_page", return_value={"publish_page_closed": True}),
             patch.object(web, "safe_video_path", return_value=Path("/finished/TEST/video.mp4")),
         ):
             sync_playwright.return_value.start.return_value = runtime
-            result = web.publish_tiktok_video(
-                "profile-1",
-                "/finished/TEST/video.mp4",
-                caption,
-                "",
-                "",
-                attach_product=False,
-            )
+            arguments = ("profile-1", "/finished/TEST/video.mp4", caption, "", "")
+            if editor_caption is not None:
+                with self.assertRaisesRegex(RuntimeError, "发布文案不匹配"):
+                    web.publish_tiktok_video(*arguments, attach_product=False)
+                click_publish.assert_not_called()
+                append_record.assert_not_called()
+                return
+            result = web.publish_tiktok_video(*arguments, attach_product=False)
 
         add_product.assert_not_called()
+        click_publish.assert_called_once_with(page)
         disable_music.assert_called_once_with(page)
         disable_check.assert_called_once_with(page)
         self.assertFalse(result["product_linked"])
+        self.assertEqual(result["caption"], final_caption)
+        self.assertEqual(result["skipped_hashtags"], skipped)
         self.assertFalse(append_record.call_args.args[-1])
 
 

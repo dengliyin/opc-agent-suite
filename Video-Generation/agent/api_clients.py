@@ -24,6 +24,14 @@ class RetryableVideoTaskError(ApiError):
     pass
 
 
+def _image_api_key_name(settings: Settings) -> str:
+    if settings.workflow == "minimax":
+        return "MINIMAX_IMAGE_API_KEY"
+    if settings.workflow == "seedance":
+        return "SEEDANCE_IMAGE_API_KEY"
+    return "OTU_API_KEY"
+
+
 class Image2Client:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -35,7 +43,7 @@ class Image2Client:
         progress: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         if not self.settings.otu_api_key:
-            raise ApiError("OTU_API_KEY 未配置")
+            raise ApiError(f"{_image_api_key_name(self.settings)} 未配置")
 
         headers = {"Authorization": f"Bearer {self.settings.otu_api_key}"}
         attempts = max(1, self.settings.image_retry_attempts)
@@ -45,7 +53,10 @@ class Image2Client:
             candidates = self.settings.image_model_candidates
             for model_index, model in enumerate(candidates):
                 for attempt in range(1, attempts + 1):
-                    normalized_prompt = _normalize_image_prompt(prompt, self.settings.image_size)
+                    normalized_prompt = _normalize_image_prompt(
+                        prompt,
+                        _effective_image_size(model, self.settings.image_size),
+                    )
                     if progress:
                         progress(f"调用图片模型 {model}，第 {attempt}/{attempts} 次尝试，prompt {len(normalized_prompt)} 字符")
                     try:
@@ -112,7 +123,7 @@ class Image2Client:
         progress: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         if not self.settings.otu_api_key:
-            raise ApiError("OTU_API_KEY 未配置")
+            raise ApiError(f"{_image_api_key_name(self.settings)} 未配置")
         if not image_paths:
             raise ApiError("图片生成调用缺少参考图")
 
@@ -124,7 +135,10 @@ class Image2Client:
             candidates = self.settings.image_model_candidates
             for model_index, model in enumerate(candidates):
                 for attempt in range(1, attempts + 1):
-                    normalized_prompt = _normalize_image_prompt(prompt, self.settings.image_size)
+                    normalized_prompt = _normalize_image_prompt(
+                        prompt,
+                        _effective_image_size(model, self.settings.image_size),
+                    )
                     if progress:
                         progress(f"调用图片模型 {model}，第 {attempt}/{attempts} 次尝试，prompt {len(normalized_prompt)} 字符")
                     try:
@@ -208,7 +222,7 @@ class Image2Client:
         payload: Dict[str, Any] = {
             "model": model,
             "prompt": prompt,
-            "size": self.settings.image_size,
+            "size": _effective_image_size(model, self.settings.image_size),
         }
         if image_paths:
             payload["images"] = [_image_to_data_uri(path) for path in image_paths[:8]]
@@ -846,7 +860,16 @@ def _extract_image_bytes(client: httpx.Client, body: Dict[str, Any]) -> bytes:
 
 
 def _is_async_gpt_image_model(model: str) -> bool:
-    return str(model).lower() in {"gpt-image-2", "gpt-image-2-2k", "gpt-image-2-4k"}
+    return str(model).lower() in {
+        "gpt-image-2",
+        "gpt-image-2-2k",
+        "gpt-image-2-4k",
+        "gpt-image-2.5",
+    }
+
+
+def _effective_image_size(model: str, requested_size: str) -> str:
+    return "720x1280" if str(model).lower() == "gpt-image-2.5" else requested_size
 
 
 def _decode_base64_image(value: str) -> bytes:

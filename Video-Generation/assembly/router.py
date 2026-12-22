@@ -324,7 +324,7 @@ def confirmed_report(
         raise ValueError("选择项不属于本次扫描，请重新扫描")
     normalized_caption_mode = core.normalize_caption_mode(caption_mode)
     if normalized_caption_mode == "karaoke" and not core.caption_runtime_ready():
-        raise RuntimeError("TikTok 卡拉 OK 字幕运行依赖不完整")
+        raise RuntimeError(core.caption_runtime_status()["detail"])
     for item in report.get("items", []):
         if item.get("script_dir") in selected_paths:
             item["caption_mode"] = normalized_caption_mode
@@ -381,6 +381,7 @@ def state() -> dict[str, Any]:
         "job": JOB.snapshot(),
         "checks": checks,
         "offline_ready": all(item["ok"] for item in checks),
+        "caption_runtime": core.caption_runtime_status(),
         "outputs": output_items(report),
         "app_root": str(APP_ROOT),
     }

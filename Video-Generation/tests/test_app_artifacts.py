@@ -14,6 +14,8 @@ from agent.app import (
     _delete_scripts,
     _export_completed,
     _function_api_model_options,
+    _function_option_detail,
+    _api_model_label,
 )
 from agent.config import Settings
 from agent.files import character_image_path, scan_scripts, storyboard_image_path, video_output_path
@@ -291,9 +293,10 @@ def test_otu_image_ui_exposes_async_gpt_image_2_and_sync_image2() -> None:
     otu_models = next(item["models"] for item in summary["api_inventory"] if item["api"] == "OTU API")
     image_models = [item for item in otu_models if "图片" in item["role"]]
 
-    assert summary["endpoint_count"] == 9
+    assert summary["api_provider_count"] == 6
+    assert summary["endpoint_count"] == 18
     assert [item["name"] for item in image_models] == [
-        "gpt-image-2 / gpt-image-2-2K / gpt-image-2-4K",
+        "gpt-image-2 / gpt-image-2-2K / gpt-image-2-4K / gpt-image-2.5",
         "image2",
     ]
     assert image_models[0]["endpoints"] == ["/v1/videos", "/v1/videos/{task_id}"]
@@ -301,10 +304,10 @@ def test_otu_image_ui_exposes_async_gpt_image_2_and_sync_image2() -> None:
 
     options = _function_api_model_options("characters", "otu:gpt-image-2-4K")
     otu_values = [item["value"] for item in options if item["value"].startswith("otu:")]
-    assert otu_values == ["otu:gpt-image-2-4K", "otu:image2"]
+    assert otu_values == ["otu:gpt-image-2-4K", "otu:gpt-image-2.5", "otu:image2"]
 
     image2 = next(item for item in options if item["value"] == "otu:image2")
-    assert image2["label"] == "OTU API / image2"
+    assert image2["label"] == "OTU API / image2 [同步 · 1K]"
     detail = next(
         item for item in summary["agent_function_map"] if item["agent"] == "Omni 片段产出 Agent"
     )["functions"][0]["option_details"]["otu:image2"]
@@ -318,3 +321,14 @@ def test_otu_image_ui_exposes_async_gpt_image_2_and_sync_image2() -> None:
         "864x1152",
         "1024x1024",
     }
+
+    image25_detail = _function_option_detail(
+        app_module.seedance_settings,
+        "characters",
+        "otu:gpt-image-2.5",
+    )
+    assert image25_detail["endpoint"] == "/v1/videos → /v1/videos/{task_id}"
+    assert image25_detail["controls"][0]["value"] == "720x1280"
+    assert [item["value"] for item in image25_detail["controls"][0]["options"]] == ["720x1280"]
+    assert "异步" in _api_model_label("otu:gpt-image-2.5")
+    assert "1K" in _api_model_label("otu:gpt-image-2.5")

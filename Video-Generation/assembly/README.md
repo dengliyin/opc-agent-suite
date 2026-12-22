@@ -43,8 +43,22 @@ $OPC_VAULT_ROOT/wiki/视频/成品视频/产品/脚本同名.mp4
 - 页面不加载 CDN、远程字体或远程图片。
 - 不通过 `npx`、`pnpm dlx` 或包管理器下载运行依赖。
 - Node、FFmpeg、FFprobe、HyperFrames、Chrome 和 GSAP 均由 9995 镜像或本目录提供。
-- 卡拉 OK 字幕使用随应用安装并缓存的 `uvx`、`mlx-whisper`、Whisper 模型和开源字体；首次使用前运行一次 `bash scripts/install_caption_runtime.sh` 完成本机安装。
+- Linux/Docker 和 Windows 使用本地 `faster-whisper`，macOS 使用 `mlx-whisper`；转写按文件名的销售国家语言执行，不上传音频。
+- Docker 镜像包含字幕组件和开源字体，模型保存在持久工作目录的 `caption-models/` 下。首次安装或切换模型时需联网下载一次，之后转写只读取本地模型；重建容器不会丢失模型。
+- 页面分别显示基础拼接环境和逐词字幕环境，缺少字幕组件或模型时仍可选择“不生成字幕”。
 - HyperFrames 的更新检查、自动安装和遥测均关闭。
+
+Docker 首次准备默认的 Whisper medium 模型：
+
+```bash
+docker compose exec video-generation python assembly/scripts/prepare_caption_model.py
+```
+
+macOS 本机安装字幕环境：
+
+```bash
+bash assembly/scripts/install_caption_runtime.sh
+```
 
 ## 验证
 

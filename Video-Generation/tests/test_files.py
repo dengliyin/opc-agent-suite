@@ -407,6 +407,18 @@ def test_scan_archived_scripts_requires_date_product_script_layout(tmp_path: Pat
     assert all(script.exported for script in scripts)
 
 
+def test_scan_archived_scripts_skips_retired_markdown_layout(tmp_path: Path) -> None:
+    settings = settings_for(tmp_path)
+    archive_dir = settings.completed_script_root / "2026-07-08" / "P1" / "old"
+    archive_dir.mkdir(parents=True)
+    (archive_dir / "old.md").write_text(
+        "# Segment 1：00:00 - 00:01\n## legacy layout\n",
+        encoding="utf-8",
+    )
+
+    assert scan_scripts(settings, include_archived=True) == []
+
+
 def test_catalog_summary_separates_video_full_mode_and_cleaned_archive(tmp_path: Path) -> None:
     settings = settings_for(tmp_path)
     settings.reference_root.mkdir(parents=True)

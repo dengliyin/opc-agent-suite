@@ -8,13 +8,18 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from opc_shared.adaptation_retirement import retire_adaptation_model
+from opc_shared.script_provenance import adaptation_provenance_path, file_fingerprint
 
+from .character_boards import character_board_assets
 from .config import Settings
 from .files import (
     ScriptFile,
+    adaptation_stale_reason,
+    artifact_matches_script,
     character_image_path,
     export_marker_path,
     fragment_delete_marker_path,
+    generation_meta_path,
     script_exported,
     storyboard_image_path,
     video_output_path,
@@ -46,6 +51,9 @@ def export_completed_scripts(
         script_key = str(script.md_path.resolve())
         if script_key not in selected:
             continue
+        if adaptation_stale_reason(script):
+            skipped.append(_skip(script, adaptation_stale_reason(script)))
+            continue
         if script_exported(script.md_path):
             skipped.append(_skip(script, "已导出"))
             continue
@@ -57,10 +65,12 @@ def export_completed_scripts(
 
         try:
             script_export_dir = export_root / _safe_folder_name(script.product_name) / _safe_folder_name(script.md_path.stem)
+            script_export_dir = _export_version_dir(script_export_dir, script)
             copied_files, moved_files = _copy_and_move_script_assets(settings, script, script_export_dir)
             archived_md_path = script_export_dir / script.md_path.name
             marker = {
                 "schema_version": 2,
+                "adaptation_sha256": script.adaptation_sha256 or file_fingerprint(script.md_path),
                 "provider": settings.provider,
                 "provider_label": settings.provider_label,
                 "product_name": script.product_name,
@@ -115,6 +125,9 @@ def deliver_hybrid_scripts(
     for script in scripts:
         if str(script.md_path.resolve()) not in selected:
             continue
+        if adaptation_stale_reason(script):
+            skipped.append(_skip(script, adaptation_stale_reason(script)))
+            continue
         if script_exported(script.md_path):
             skipped.append(_skip(script, "已交付"))
             continue
@@ -130,6 +143,7 @@ def deliver_hybrid_scripts(
                 / _safe_folder_name(script.source_script or script.md_path.parent.name)
                 / _safe_folder_name(script.md_path.stem)
             )
+            script_export_dir = _export_version_dir(script_export_dir, script)
             copied_files = _copy_hybrid_delivery_assets(settings, script, script_export_dir)
             original_video_paths = [
                 video_output_path(settings, script.product_name, script.md_path, segment.index)
@@ -145,6 +159,7 @@ def deliver_hybrid_scripts(
             )
             marker = {
                 "schema_version": 2,
+                "adaptation_sha256": script.adaptation_sha256 or file_fingerprint(script.md_path),
                 "delivery_mode": "hybrid_move",
                 "provider": settings.provider,
                 "provider_label": settings.provider_label,
@@ -222,6 +237,8 @@ def restore_hybrid_deliveries(
                         raise FileExistsError(f"恢复目标已存在：{original}")
                     original.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(archived), str(original))
+                    if generation_meta_path(archived).is_file():
+                        shutil.move(str(generation_meta_path(archived)), str(generation_meta_path(original)))
                     restored_videos.append(str(original))
                 archived.with_suffix(archived.suffix + DELIVERY_SIDECAR_SUFFIX).unlink(missing_ok=True)
             for raw_path in marker.get("copied_files") or []:
@@ -297,7 +314,7 @@ def delete_archived_scripts(
         if str(script.md_path.resolve()) not in selected:
             continue
         marker_path = export_marker_path(script.md_path)
-        if (not script.exported and settings.workflow != "hybrid_omni") or not marker_path.is_file():
+        if (not script.exported and not settings.is_hybrid) or not marker_path.is_file():
             skipped.append(_skip(script, "未归档"))
             continue
         try:
@@ -322,7 +339,7 @@ def delete_archived_scripts(
                 active_md_path,
                 settings.provider,
                 script.script_type,
-                settings.workflow,
+                "hybrid_omni" if settings.is_hybrid else settings.workflow,
             )
             retirement = retire_adaptation_model(
                 product_script_root,
@@ -413,9 +430,19 @@ def dated_export_root(settings: Settings) -> Path:
     return default_export_root(settings) / time.strftime("%Y-%m-%d")
 
 
+def _export_version_dir(target_dir: Path, script: ScriptFile) -> Path:
+    archived_script = target_dir / script.md_path.name
+    current_hash = file_fingerprint(script.md_path)
+    if archived_script.is_file() and file_fingerprint(archived_script) != current_hash:
+        return target_dir.with_name(f"{target_dir.name}--{current_hash[:12]}")
+    return target_dir
+
+
 def _copy_and_move_script_assets(settings: Settings, script: ScriptFile, target_dir: Path) -> tuple[List[str], List[str]]:
     prefix = settings.artifact_prefix
     copy_sources: List[Path] = [script.md_path]
+    if adaptation_provenance_path(script.md_path).is_file():
+        copy_sources.append(adaptation_provenance_path(script.md_path))
     move_sources: List[Path] = []
     for segment in script.segments:
         character_path = character_image_path(script.md_path, segment.index, prefix)
@@ -424,6 +451,8 @@ def _copy_and_move_script_assets(settings: Settings, script: ScriptFile, target_
             character_meta_path = storyboard_meta_path(character_path)
             if character_meta_path.exists():
                 move_sources.append(character_meta_path)
+        if settings.workflow in {"seedance", "minimax"}:
+            move_sources.extend(character_board_assets(character_path))
         storyboard_path = storyboard_image_path(script.md_path, segment.index, prefix)
         if storyboard_path.exists():
             move_sources.append(storyboard_path)
@@ -431,6 +460,7 @@ def _copy_and_move_script_assets(settings: Settings, script: ScriptFile, target_
             if meta_path.exists():
                 move_sources.append(meta_path)
         move_sources.append(video_output_path(settings, script.product_name, script.md_path, segment.index))
+    move_sources.extend(generation_meta_path(path) for path in list(move_sources) if generation_meta_path(path).is_file())
 
     missing = [str(path) for path in move_sources if not path.exists()]
     if missing:
@@ -458,12 +488,17 @@ def _copy_and_move_script_assets(settings: Settings, script: ScriptFile, target_
 
 def _copy_hybrid_delivery_assets(settings: Settings, script: ScriptFile, target_dir: Path) -> List[str]:
     sources = [script.md_path]
+    if adaptation_provenance_path(script.md_path).is_file():
+        sources.append(adaptation_provenance_path(script.md_path))
     for segment in script.segments:
         character = character_image_path(script.md_path, segment.index, settings.artifact_prefix)
         storyboard = storyboard_image_path(script.md_path, segment.index, settings.artifact_prefix)
         for path in (character, storyboard_meta_path(character), storyboard, storyboard_meta_path(storyboard)):
             if path.exists():
                 sources.append(path)
+        if settings.workflow in {"seedance", "minimax"}:
+            sources.extend(character_board_assets(character))
+    sources.extend(generation_meta_path(path) for path in list(sources) if generation_meta_path(path).is_file())
     conflicts = [target_dir / source.name for source in sources if (target_dir / source.name).exists()]
     if conflicts:
         raise FileExistsError(f"归档目录已存在同名文件：{conflicts[0]}")
@@ -491,6 +526,8 @@ def _move_hybrid_delivery_videos(
     sidecars = []
     for original, target in zip(original_paths, targets):
         shutil.move(str(original), str(target))
+        if generation_meta_path(original).is_file():
+            shutil.move(str(generation_meta_path(original)), str(generation_meta_path(target)))
         moved.append(str(target))
         sidecars.append(_write_delivery_sidecar(settings, script, target, original, marker_path))
     return moved, sidecars
@@ -535,9 +572,11 @@ def _remove_empty_parents(path: Path, stop: Path) -> None:
 
 
 def missing_videos_for_script(settings: Settings, script: ScriptFile) -> List[str]:
+    if adaptation_stale_reason(script):
+        return [adaptation_stale_reason(script)]
     missing: List[str] = []
     for segment in script.segments:
-        if not video_output_path(settings, script.product_name, script.md_path, segment.index).exists():
+        if not artifact_matches_script(video_output_path(settings, script.product_name, script.md_path, segment.index), script):
             missing.append(f"片段{segment.index}视频")
     return missing
 
@@ -570,7 +609,7 @@ def _media_records(paths: Sequence[str], archived_md_path: Path) -> List[Dict[st
         path = Path(raw_path)
         if path.name == archived_md_path.name:
             continue
-        if path.suffix.lower() not in MEDIA_EXTENSIONS and not path.name.endswith(".product-lock.json"):
+        if path.suffix.lower() not in MEDIA_EXTENSIONS and not path.name.endswith((".product-lock.json", ".characters.json")):
             continue
         records.append(
             {
@@ -590,6 +629,10 @@ def _media_type(path: Path) -> str:
         return "video"
     if path.name.endswith(".product-lock.json"):
         return "storyboard_meta"
+    if path.name.endswith(".characters.json"):
+        return "character_meta"
+    if path.name.endswith(".generation.json"):
+        return "generation_meta"
     return "image"
 
 
@@ -605,8 +648,12 @@ def _restore_moved_assets(settings: Settings, script: ScriptFile, marker: Dict[s
         ]
         originals.insert(1, storyboard_meta_path(originals[0]))
         originals.append(storyboard_meta_path(originals[-1]))
+        if settings.workflow in {"seedance", "minimax"}:
+            archived_board = moved_by_name.get(originals[0].name, script.md_path.parent / originals[0].name)
+            originals.extend(active_md_path.parent / path.name for path in character_board_assets(archived_board))
         if restore_videos:
             originals.append(video_output_path(settings, script.product_name, active_md_path, segment.index))
+        originals.extend(generation_meta_path(path) for path in list(originals))
         if segment.index == 1:
             originals.insert(0, active_md_path)
         for original in originals:

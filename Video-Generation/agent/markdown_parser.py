@@ -32,6 +32,17 @@ DIRECT_VIDEO_LAYOUT_GUARD = (
     "镜头只能按脚本时间顺序依次切换，任何时刻只能显示当前时间段对应的一个镜头。"
 )
 
+SEEDANCE_SHOT_RE = re.compile(r"^#{1,6}\s*\d+\s*[｜|].*$", re.MULTILINE)
+SEEDANCE_CLEAN_FRAME_GUARD = (
+    "始终使用单一9:16全屏画面，禁止分屏、拼贴、网格、画中画、标题栏、镜头编号、时间条、字幕或说明文字。"
+)
+
+
+@dataclass(frozen=True)
+class CharacterRole:
+    character_id: str
+    description: str
+
 
 @dataclass(frozen=True)
 class Segment:
@@ -114,6 +125,73 @@ def _character_indices(value: str) -> Tuple[int, ...]:
             for match in re.finditer(r"character[_-]?0*(\d+)", value or "", re.IGNORECASE)
         )
     )
+
+
+def segment_character_roles(segment: Segment) -> List[CharacterRole]:
+    """Read identities, not every character ID mentioned by a shot or reuse note."""
+    prompt = segment.character_prompt.replace("**", "").strip()
+    prompt = re.sub(
+        r"(?m)^(\s*[^：:\n（）()]{1,24})[（(](character[_-]?0*\d+)[）)]\s*[：:]",
+        r"\2（\1）：",
+        prompt,
+        flags=re.IGNORECASE,
+    )
+    if segment.character_generation_mode == "无人物场景" or re.search(r"^角色\s*ID\s*[：:]\s*无\s*$", prompt, re.MULTILINE):
+        return []
+    controls = re.compile(r"^\s*(?:角色\s*ID|生成方式|参考来源)\s*[：:]", re.IGNORECASE)
+    id_fields = re.findall(r"^\s*角色\s*ID\s*[：:]\s*([^\n]+)", prompt, re.MULTILINE | re.IGNORECASE)
+    separate_id_fields = len(id_fields) > 1 and all(len(_character_indices(field)) == 1 for field in id_fields)
+    body_lines = []
+    for line in prompt.splitlines():
+        if controls.match(line):
+            if separate_id_fields and re.match(r"^\s*角色\s*ID", line, re.IGNORECASE):
+                body_lines.append(f"character_{_character_indices(line)[0]:02d}：")
+            continue
+        body_lines.append(line)
+    body = "\n".join(body_lines).strip("\n- ")
+    declared = segment.defined_character_indices or _character_indices(body)
+    indices = declared or (1,)
+    direct_reuse = segment.reuses_character or segment.character_generation_mode == "直接复用"
+    has_individual_definitions = re.search(
+        r"^\s*(?:#{1,6}\s*)?character[_-]?0*\d+\s*(?:[：:（(]|(?:为|是|约|沿用)\b)",
+        body,
+        re.MULTILINE | re.IGNORECASE,
+    )
+    if direct_reuse and not has_individual_definitions and "人物身份与当前外观" not in body:
+        return [CharacterRole(f"character_{index:02d}", "") for index in indices]
+    # A role definition may be a heading, a colon-delimited block, or inline prose.
+    starts = list(re.finditer(r"character[_-]?0*(\d+)(?=\s|[：:（(])", body, re.IGNORECASE))
+    descriptions = {}
+    description_priority = {}
+    for position, match in enumerate(starts):
+        character_index = int(match.group(1))
+        if character_index not in indices:
+            continue
+        end = starts[position + 1].start() if position + 1 < len(starts) else len(body)
+        remainder = body[match.end() : end]
+        line_prefix = body[body.rfind("\n", 0, match.start()) + 1 : match.start()]
+        explicit = bool(
+            re.match(r"\s*(?:[（(][^）)\n]+[）)]\s*)?[：:]", remainder)
+            or re.fullmatch(r"\s*#{1,6}\s*", line_prefix)
+        )
+        priority = 1 if explicit else 0
+        if description_priority.get(character_index, -1) >= priority:
+            continue
+        if not explicit and re.match(r"\s*(?:人物图|人物参考图|人物参考板|角色图)", remainder):
+            continue
+        value = remainder.lstrip(" \t：:\n#-，、")
+        value = re.split(r"(?:^|(?<=[。\n]))\s*(?:整体画面|整体风格|画面内容|禁止事项)\s*[：:]?", value, maxsplit=1)[0]
+        value = re.sub(r"\n\s*#{1,6}\s*$", "", value).strip()
+        if value:
+            descriptions[character_index] = value
+            description_priority[character_index] = priority
+    if len(indices) == 1 and not descriptions:
+        descriptions[indices[0]] = body
+    missing = [index for index in indices if not descriptions.get(index)]
+    if missing and not direct_reuse:
+        joined = "、".join(f"character_{index:02d}" for index in missing)
+        raise ValueError(f"片段{segment.index}缺少独立角色描述：{joined}；请分别编写每个角色的外观，避免合并生成人物")
+    return [CharacterRole(f"character_{index:02d}", descriptions.get(index, "")) for index in indices]
 
 
 def character_source_segment_index(segments: List[Segment], segment: Segment) -> int:
@@ -299,6 +377,153 @@ def build_direct_video_prompt(segment: Segment) -> str:
         f"{technical_padding_prompt}\n"
         "当前片段镜头脚本如下：\n"
         f"{shot_script}"
+    )
+
+
+def build_seedance_character_prompt(
+    segment: Segment,
+    *,
+    has_identity_reference: bool,
+    realism_style: str = "",
+    role: Optional[CharacterRole] = None,
+) -> str:
+    roles = segment_character_roles(segment) if role is None else [role]
+    if role is None:
+        if len(roles) > 1:
+            raise ValueError("人物单图生成必须指定一个独立角色")
+        role = roles[0] if roles else None
+    source_rule = (
+        "本次仅使用从原片提取的拍摄质感文字，原片图片未作为生图输入。"
+        "以下内容只约束摄影质感，不提供任何人物身份、五官、发型、服装、动作、构图或场景设计；"
+        f"拍摄质感：{realism_style}\n"
+        if realism_style
+        else ""
+    )
+    if role is None:
+        return (
+            "生成一张竖版9:16、真实手机拍摄质感的无人物环境参考图。"
+            "输入图1是产品参考图，本张环境参考图不展示产品或包装。"
+            f"{source_rule}"
+            "严格保持无人物场景，不得添加人物、脸、手、人体轮廓、镜中人或人形倒影；"
+            "不得为了建立角色参考而虚构任何角色。保留自然环境光、轻微手机噪点和未经商业精修的日常质感。"
+            "禁止分屏、拼贴、网格、编号、标签或可见文字。\n\n"
+            f"无人物场景描述：\n{segment.character_prompt.strip()}"
+        )
+    identity_rule = (
+        f"输入图2是此前已生成的同一角色 {role.character_id} 的独立身份图，必须保持该角色的身份、五官和体型；"
+        "沿用已确定的脸型、眉眼鼻唇比例和个人特征，不得为了增加真实感重新设计五官、随机加痣或疤痕、"
+        "改变年龄或把同一角色换成另一个人；只更新文字明确要求变化的造型和状态。"
+        if has_identity_reference
+        else "本段没有此前的新人物身份图，必须完全依据文字描述设计一个新人物；"
+        "在文字未指定的五官细节上建立自然的个体差异，让脸型、眉眼、鼻唇比例形成一个独立且可信的人，"
+        "不要套用统一的漂亮脸模板，也不要用固定的面部缺陷模板替代人物设计；首次确定的身份供后续同 ID 角色延续。"
+    )
+    return (
+        f"本次只生成一个独立角色 {role.character_id} 的单张身份参考照片。"
+        "照片为竖版9:16、来自真实手机视频的自然暂停帧，不是商业人像、广告摄影、写真或影棚照片。"
+        "输入图1是产品参考图，只用于理解上下文，本张人物单图不得出现产品、包装或使用产品动作；"
+        f"{source_rule}"
+        f"{identity_rule}"
+        "人物身份、年龄、性别、肤色、发型、服装和本段造型必须以以下文字描述为准；"
+        "人物应像现实中的普通人：五官自然且不完全对称，保留这个角色独有的脸型、五官比例和个人特征；"
+        "真实毛孔与皮肤细纹应随部位自然变化，不是覆盖全脸的均匀砂纸纹理；"
+        "根据角色年龄、肤质和光线，适量呈现脸颊细绒毛、眼下细微纹理、嘴唇纹理、局部肤色变化，"
+        "鼻翼或额头可有少量自然皮脂反光，发际线与零散发丝应有真实的疏密变化。"
+        "这些细节不是必须逐项添加的瑕疵清单：不得给所有人统一加红鼻翼、痘印、黑眼圈、皱纹或油亮皮肤，"
+        "不得刻意把年轻角色做老，也不得消除成熟角色已有的年龄特征；自然皮肤不等于脏乱或皮肤病。"
+        "眼睛应有自然的眼睑结构、湿润感和适量环境反光，不要玻璃珠般的眼球、空洞凝视或过度锐利的虹膜；"
+        "表情瞬间、唇形和可见牙齿应符合本人，不做统一露齿笑或标准瓷白牙。"
+        "使用生活空间已有的环境光，保留温和的明暗与肤色过渡，不额外布置影棚灯、轮廓光或广告式柔光；"
+        "曝光和白平衡服从场景及拍摄质感文字，不强制所有图都偏暖、低对比或低饱和。"
+        "允许轻微手机颗粒、压缩感和局部曝光差异，但身份参考图的面部、眼睛轮廓及可见皮肤细节必须清楚；"
+        "不得为了去 AI 感故意失焦、手抖、运动模糊、涂抹皮肤或添加大面积噪点，也不要以过度锐化换取清晰。"
+        "人物表情松弛自然，不要标准广告式微笑；文字要求展示的身份特征、面部、发型或服装须清楚，不得被其他人遮挡。"
+        "若文字明确仅手部、背影或戴口罩入镜，保留这些可见性限制，不得擅自补出正脸或虚构面貌。"
+        "禁止美颜、磨皮、塑料皮肤、瓷娃娃皮肤、网红脸、统一脸型、过度对称五官、刻意放大明亮眼睛、完美牙齿、"
+        "影棚布光、商业精修、广告模特姿势和摆拍式合影；禁止重复贴图式假毛孔、蜡质高光、液化瘦脸、"
+        "杂志封面修饰、CG 渲染感和绘画质感；"
+        "单图中不得出现其他角色、合影、镜中第二个人或背景路人；不得重复展示同一人物的多个角度。"
+        "结果只能是一张自然完整画面，禁止分屏、拼贴、网格、画中画、文字说明或参考图版式。"
+        "不要把角色编号画在图片里，编号由程序在拼板时统一添加。\n\n"
+        f"当前唯一角色 {role.character_id} 的文字描述：\n"
+        f"{role.description.strip()}\n\n"
+        "最高优先级最终执行规则（覆盖上方角色描述中的冲突要求）：上述角色文字只用于提取人物的年龄、身份、肤色、五官、发型、"
+        "服装、配饰和连续性状态；忽略其中关于人物造型参考板、左右并排展示、纯色背景、棚拍、标准正面照和摆拍姿势的要求。"
+        "最终画面必须像第三方用普通手机在真实生活空间随手拍到的一帧，禁止自拍透视、持机手臂和人物展示板构图。"
+        "不论描述中原先要求多少角色或多少角度，本次始终只展示当前唯一角色的一次完整可见外观。"
+        "仅手部、背影或口罩遮挡的限制高于正面肖像要求，不得额外补脸、去口罩或补出未描述的身体部位。"
+        "不得自动美化人物，不得把普通人改造成网红、模特或同一张模板脸，也不得统一套用歪鼻梁、大小鼻孔、后缩下巴等缺陷；"
+        "脚本明确的人物特征仍须保留。身份连续性与可见性限制高于增加真实感细节，清晰身份图高于来源质感中的模糊要求。"
+        "最终应是同一个具体的人在日常空间被手机清楚记录，而不是精修模特照、白底证件照或人为做旧的瑕疵展示照。"
+    )
+
+
+def _seedance_role_registry(segment: Segment) -> str:
+    roles = segment_character_roles(segment)
+    if not roles:
+        return "本段为无人物场景，参考图仅锁定环境，不得凭空添加角色、脸、手或人物倒影。\n"
+    entries = []
+    for position, role in enumerate(roles):
+        if len(roles) == 1:
+            location = "唯一画格"
+        elif len(roles) == 2:
+            location = "左格" if position == 0 else "右格"
+        else:
+            location = f"第{position // 2 + 1}行第{position % 2 + 1}列"
+        entries.append(f"{role.character_id}（{location}）：{role.description or '沿用此前同一角色身份'}")
+    return (
+        "角色身份索引：人物参考板的每格只对应一个角色，按以下编号和位置读取；"
+        "不同角色不得合并、互换身份，不得因为参考板包含多人就让所有人同时出镜。"
+        "每个镜头仅使用脚本指定的角色 ID；脚本使用人物称谓时，按下列唯一外观定义对应角色，不能随意交换。\n"
+        + "\n".join(entries)
+        + "\n参考板上的 character 编号、标签、格线、留白和整张拼板仅是身份索引，"
+        "不得复制到故事板的镜头画面或最终视频，不得作为视频首帧，不得从整张参考板缩放进入镜头。\n"
+    )
+
+
+def _seedance_shot_script(segment: Segment) -> str:
+    match = SEEDANCE_SHOT_RE.search(segment.storyboard_prompt)
+    if match is None:
+        raise ValueError(f"片段{segment.index}未找到 Seedance 镜头脚本")
+    return segment.storyboard_prompt[match.start() :].strip()
+
+
+def build_seedance_storyboard_image_prompt(segment: Segment) -> str:
+    return (
+        "生成一张竖版9:16的写实分镜故事板图片。输入图1锁定产品外观，输入图2锁定新人物身份。"
+        "严格按下面镜头脚本的时间顺序排布，每个镜头只显示一个代表性瞬间；保持人物、产品、场景和动作连续。"
+        "不得复制原爆款人物身份，不得加入脚本没有的品牌、文字、促销信息或产品功能。\n\n"
+        f"{_seedance_role_registry(segment)}\n"
+        "当前Segment镜头脚本：\n"
+        f"{_seedance_shot_script(segment)}"
+    )
+
+
+def build_seedance_video_prompt(segment: Segment) -> str:
+    return (
+        "按照输入的故事版图片和下方镜头脚本生成视频。故事版只用于理解画面、动作和镜头顺序，不得把整张故事板版式放进成片。"
+        f"{SEEDANCE_CLEAN_FRAME_GUARD}"
+        "角色参考板的 character 编号、标签、格线和整张拼板不得进入成片；角色编号只用于身份对应。"
+        "镜头只能按时间顺序切换，任何时刻只能显示当前镜头；保持人物身份、产品外观、场景状态和运动方向连续。"
+        "严格执行脚本中的画面、动作/景别、构图、拍摄方式、声音、台词和时间，不得新增、合并、重排或延长剧情。"
+        f"{CAMERA_VISIBILITY_GUARD}"
+        "画面应为自然真实的手机实拍短视频质感。\n\n"
+        "当前Segment镜头脚本：\n"
+        f"{_seedance_shot_script(segment)}"
+    )
+
+
+def build_seedance_direct_video_prompt(segment: Segment) -> str:
+    return (
+        "根据第一张产品参考图、第二张新人物图和下方镜头脚本直接生成视频。"
+        "产品外观以第一张图为准，新人物身份以第二张带角色编号的人物参考板为准。"
+        "始终使用单一9:16全屏画面，禁止分屏、拼贴、网格、画中画、故事板版式、字幕或说明文字。"
+        "镜头只能按时间顺序切换，任何时刻只能显示当前镜头；严格执行脚本时间、动作、声音和台词。"
+        f"{CAMERA_VISIBILITY_GUARD}"
+        "画面应为自然真实的手机实拍短视频质感。\n\n"
+        f"{_seedance_role_registry(segment)}\n"
+        "当前Segment镜头脚本：\n"
+        f"{_seedance_shot_script(segment)}"
     )
 
 

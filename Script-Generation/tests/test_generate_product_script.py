@@ -907,7 +907,7 @@ class GenerateProductScriptTests(unittest.TestCase):
         self.assertEqual(disabled["thinking"], {"type": "disabled"})
         self.assertEqual(disabled["max_tokens"], 96 * 1024)
 
-    def test_existing_clone_is_reused_without_model_call(self):
+    def test_existing_clone_is_regenerated_with_model_call(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             reference = root / "US-author-1234567890123456789.md"
@@ -927,13 +927,18 @@ class GenerateProductScriptTests(unittest.TestCase):
             )
             args = argparse.Namespace(dry_run=False, output_dir=str(output_dir), enable_mutation=False)
 
-            with patch.object(generate_product_script, "generate_validated_clone") as generate_clone:
+            regenerated = "### 镜头 1 (00:00.000 - 00:01.000)\n* **[主体]** 新人物\n"
+            with patch.object(
+                generate_product_script,
+                "generate_validated_clone",
+                return_value=(regenerated, {"fresh": True}, "openai", "content"),
+            ) as generate_clone:
                 text, raw, endpoint, _field = generate_product_script.run_script_pipeline(config, args)
 
-            generate_clone.assert_not_called()
-            self.assertIn("成年人物", text)
-            self.assertTrue(raw["reused_existing_clone"])
-            self.assertEqual(endpoint, "reused")
+            generate_clone.assert_called_once()
+            self.assertEqual(text, regenerated)
+            self.assertTrue(raw["fresh"])
+            self.assertEqual(endpoint, "openai")
 
     def test_invalid_existing_clone_is_regenerated_instead_of_reused(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -970,6 +975,29 @@ class GenerateProductScriptTests(unittest.TestCase):
             self.assertEqual(text, regenerated)
             self.assertTrue(raw["fresh"])
             self.assertEqual(endpoint, "openai")
+
+    def test_mutation_requires_existing_confirmed_clone(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            reference = root / "US-author-1234567890123456789.md"
+            reference.write_text("### 镜头 1 (00:00.000 - 00:01.000)\n", encoding="utf-8")
+            config = {
+                "script_reference_script_path": str(reference),
+                "script_product_document_path": str(root / "产品-产品信息.md"),
+                "script_enable_mutation_rewrite": "true",
+            }
+            args = argparse.Namespace(
+                dry_run=False,
+                output_dir=str(root / "outputs"),
+                enable_mutation=True,
+                mutation_source="",
+            )
+
+            with patch.object(generate_product_script, "generate_validated_clone") as generate_clone:
+                with self.assertRaisesRegex(RuntimeError, "裂变必须以已复刻脚本为输入源"):
+                    generate_product_script.run_script_pipeline(config, args)
+
+            generate_clone.assert_not_called()
 
     def test_clone_structure_failure_retries_three_times_after_first_attempt(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -40,18 +40,20 @@ class AppHeaderTest(unittest.TestCase):
         post.assert_called_once_with("/browser/list", {"page": 0, "pageSize": 100})
 
     @patch("finished_video_manager.web.bitbrowser_post")
-    def test_profiles_are_sorted_by_country_then_descending_sequence(self, post) -> None:
+    def test_profiles_are_sorted_by_country_store_and_numeric_channel_not_sequence(self, post) -> None:
         post.return_value = {
             "success": True,
             "data": {
                 "list": [
-                    {"id": "ie-11", "seq": 11, "name": "IE-shop-type-channel-user"},
-                    {"id": "fr-14", "seq": 14, "name": "FR-shop-type-channel-user"},
-                    {"id": "es-9", "seq": 9, "name": "ES-shop-type-channel-user"},
-                    {"id": "fr-13", "seq": 13, "name": "FR-shop-type-channel-user2"},
+                    {"id": "ie-11", "seq": 11, "name": "IE-shop-跨境1店-渠道1号-user"},
+                    {"id": "fr-14", "seq": 14, "name": "FR-shop-跨境2店-渠道10号-user"},
+                    {"id": "es-9", "seq": 9, "name": "ES-shop-跨境1店-渠道1号-user"},
+                    {"id": "fr-13", "seq": 13, "name": "FR-shop-跨境2店-渠道2号-user"},
+                    {"id": "fr-10", "seq": 999, "name": "FR-shop-跨境10店-渠道1号-user"},
+                    {"id": "fr-1", "seq": 1, "name": "FR-shop-跨境1店-渠道4号-user"},
                     {"id": "unknown", "seq": 99, "name": "未命名窗口"},
                 ],
-                "totalNum": 5,
+                "totalNum": 7,
             },
         }
 
@@ -59,8 +61,9 @@ class AppHeaderTest(unittest.TestCase):
 
         self.assertEqual(
             [profile["id"] for profile in profiles],
-            ["es-9", "fr-14", "fr-13", "ie-11", "unknown"],
+            ["es-9", "fr-1", "fr-13", "fr-14", "fr-10", "ie-11", "unknown"],
         )
+        self.assertEqual(next(profile["seq"] for profile in profiles if profile["id"] == "fr-10"), 999)
 
     def test_us_alias_profile_names_are_recognized(self) -> None:
         direct = parse_bitbrowser_profile_name("美区珠宝")
@@ -76,7 +79,7 @@ class AppHeaderTest(unittest.TestCase):
         self.assertNotIn('/api/bitbrowser/groups', HTML)
 
     def test_publish_page_only_offers_queue_publishing(self) -> None:
-        self.assertIn('onclick="enqueueSelected()">加入队列</button>', HTML)
+        self.assertIn('onclick="enqueueSelected()">加入 TikTok 队列</button>', HTML)
         self.assertNotIn('onclick="manualUpload()"', HTML)
         self.assertNotIn('onclick="autoPublish()"', HTML)
         self.assertNotIn('/api/tiktok/manual-upload', HTML)
