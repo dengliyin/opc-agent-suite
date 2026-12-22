@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -40,6 +41,14 @@ def _validate_queue_target(task: dict[str, Any]) -> None:
 
 def now_text() -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+
+
+def _validate_post(post: dict[str, Any]) -> None:
+    if not isinstance(post, dict) or not isinstance(post.get("post_url"), str):
+        raise ValueError("缺少 TikTok 作品链接")
+    match = re.fullmatch(r"https://www\.tiktok\.com/@[A-Za-z0-9._]+/video/([0-9]+)", post["post_url"])
+    if not match or match[1] != post.get("post_id"):
+        raise ValueError("TikTok 作品链接无效或与作品 ID 不一致")
 
 
 class PublishQueue:
@@ -124,6 +133,19 @@ class PublishQueue:
             ):
                 if column not in columns:
                     connection.execute(f"ALTER TABLE queue_tasks ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS queue_verifications (
+                    task_id INTEGER PRIMARY KEY REFERENCES queue_tasks(id),
+                    post_id TEXT UNIQUE,
+                    post_url TEXT NOT NULL,
+                    verification_status TEXT NOT NULL,
+                    verification_message TEXT NOT NULL,
+                    verified_at TEXT NOT NULL,
+                    verification_candidates TEXT NOT NULL
+                )
+                """
+            )
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS queue_meta (
@@ -261,7 +283,17 @@ class PublishQueue:
 
     def payload(self) -> dict[str, Any]:
         with self._connect() as connection:
-            rows = [dict(row) for row in connection.execute("SELECT * FROM queue_tasks ORDER BY position, id")]
+            rows = [dict(row) for row in connection.execute(
+                """
+                SELECT t.*, COALESCE(v.post_id, '') AS post_id, COALESCE(v.post_url, '') AS post_url,
+                       COALESCE(v.verification_status, '') AS verification_status,
+                       COALESCE(v.verification_message, '') AS verification_message,
+                       COALESCE(v.verified_at, '') AS verified_at,
+                       COALESCE(v.verification_candidates, '[]') AS verification_candidates
+                FROM queue_tasks t LEFT JOIN queue_verifications v ON v.task_id=t.id
+                ORDER BY t.position, t.id
+                """
+            )]
             paused = self._get_meta(connection, "paused", "0") == "1"
             next_run_at = float(self._get_meta(connection, "next_run_at", "0") or 0)
             execution_mode = self._get_meta(connection, "execution_mode", "visible")
@@ -274,6 +306,7 @@ class PublishQueue:
             row["attach_product"] = bool(row.get("attach_product"))
             row["skipped_hashtags"] = json.loads(row["skipped_hashtags"])
             row["photo_paths"] = json.loads(row["photo_paths"])
+            row["verification_candidates"] = json.loads(row["verification_candidates"])
             counts[row["status"]] = counts.get(row["status"], 0) + 1
         return {
             "tasks": rows,
@@ -285,6 +318,69 @@ class PublishQueue:
             "scheduled_at": scheduled_at,
             "server_time": time.time(),
         }
+
+    def save_verification(self, task_id: int, result: dict[str, Any]) -> None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._write_verification(connection, task_id, result)
+
+    def confirm_verification(self, task_id: int, post_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT verification_candidates FROM queue_verifications WHERE task_id=? AND verification_status='ambiguous'",
+                (task_id,),
+            ).fetchone()
+            candidates = json.loads(row[0]) if row else []
+            for candidate in candidates:
+                if candidate["post_id"] == post_id:
+                    self._write_verification(connection, task_id, {
+                        "verification_status": "matched", "verification_message": "已人工确认",
+                        "post_id": post_id, "post_url": candidate["post_url"],
+                    })
+                    return
+            raise ValueError("请选择此任务当前核对出的候选作品")
+
+    def _write_verification(self, connection: sqlite3.Connection, task_id: int, result: dict[str, Any]) -> None:
+        row = connection.execute(
+            """
+            SELECT v.post_id FROM queue_tasks t LEFT JOIN queue_verifications v ON v.task_id=t.id
+            WHERE t.id=? AND t.platform='tiktok' AND t.content_type='video' AND t.status='published'
+            """, (task_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError("只能核对已发布的 TikTok 视频")
+        if row["post_id"]:
+            raise ValueError("此任务已有作品 ID，不能覆盖")
+
+        status = result.get("verification_status")
+        candidates = result.get("verification_candidates", [])
+        if status not in ("matched", "not_found", "ambiguous", "error"):
+            raise ValueError("核对状态无效")
+        if status == "matched":
+            _validate_post(result)
+        elif result.get("post_id") or result.get("post_url"):
+            raise ValueError("未匹配时不能写入作品 ID 或链接")
+        if not isinstance(candidates, list) or bool(candidates) != (status == "ambiguous"):
+            raise ValueError("待确认的核对结果需包含候选作品")
+        for candidate in candidates:
+            _validate_post(candidate)
+        try:
+            connection.execute(
+                """
+                INSERT INTO queue_verifications (
+                    task_id, post_id, post_url, verification_status, verification_message, verified_at, verification_candidates
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    post_id=excluded.post_id, post_url=excluded.post_url, verification_status=excluded.verification_status,
+                    verification_message=excluded.verification_message, verified_at=excluded.verified_at,
+                    verification_candidates=excluded.verification_candidates
+                """,
+                (task_id, result.get("post_id") or None, result.get("post_url") or "", status,
+                 result.get("verification_message") or "", now_text(), json.dumps(candidates, ensure_ascii=False)),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("该作品 ID 已关联其他任务") from exc
 
     def control(self, action: str, execution_mode: str = "", scheduled_at: float = 0) -> dict[str, Any]:
         with self._connect() as connection:
@@ -330,6 +426,33 @@ class PublishQueue:
                 raise ValueError("不支持的队列操作")
         self._wake_event.set()
         return self.payload()
+
+    def delete_canceled(self, task_ids: list[int]) -> int:
+        return self._delete_tasks(task_ids, "canceled")
+
+    def delete_published(self, task_ids: list[int]) -> int:
+        return self._delete_tasks(task_ids, "published")
+
+    def _delete_tasks(self, task_ids: list[int], status: str) -> int:
+        label = {"canceled": "已取消", "published": "已发布"}[status]
+        if (not isinstance(task_ids, list) or not task_ids
+                or any(type(i) is not int or not 0 < i < 2**63 for i in task_ids)
+                or len(set(task_ids)) != len(task_ids)):
+            raise ValueError(f"请选择要删除的{label}任务，任务 ID 必须有效且不能重复")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if status == "published":
+                connection.executemany(
+                    "DELETE FROM queue_verifications WHERE task_id=?",
+                    ((task_id,) for task_id in task_ids),
+                )
+            deleted = connection.executemany(
+                "DELETE FROM queue_tasks WHERE id=? AND status=?",
+                ((task_id, status) for task_id in task_ids),
+            ).rowcount
+            if deleted != len(task_ids):
+                raise ValueError(f"部分任务不存在或不是{label}状态，本次未删除任何记录，请刷新后重试")
+        return deleted
 
     def task_action(self, task_id: int, action: str) -> dict[str, Any]:
         with self._connect() as connection:
