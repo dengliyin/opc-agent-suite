@@ -6,6 +6,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -21,6 +22,13 @@ from typing import Any
 
 from opc_shared.adaptation_retirement import load_adaptation_retirements, retired_model_record
 from opc_shared.global_ai import load_profile, runtime_override_active, set_runtime_overrides
+from opc_shared.script_provenance import (
+    adaptation_freshness,
+    adaptation_provenance_path,
+    content_fingerprint,
+    file_fingerprint,
+    write_adaptation_provenance,
+)
 from opc_shared.vault_snapshot import cached_or_empty, incremental_records, load_snapshot, refresh_snapshot
 
 from opc_engine.core.project_assets import (
@@ -56,9 +64,98 @@ ADAPTATION_STATUS_LOG_LOCK = threading.Lock()
 ADAPTATION_TARGET_PROFILES = {
     "veo": {"label": "Veo", "segment_seconds": 8},
     "omni": {"label": "Omni", "segment_seconds": 10},
+    "seedance": {"label": "Seedance", "segment_seconds": 15},
+    "minimax": {"label": "Minimax", "segment_seconds": 15},
     "grok": {"label": "Grok", "segment_seconds": 30, "min_segment_seconds": 6, "segment_label": "6-30 秒"},
 }
+SEEDANCE_FIELDS = ("画面内容", "动作/景别", "构图", "拍摄方式", "声音", "台词", "时间")
+SEEDANCE_SHOT_RE = re.compile(r"(?m)^###\s*(?P<number>\d{2})\s*｜\s*(?P<title>\S.*?)\s*$")
+SEEDANCE_FIELD_RE = re.compile(r"(?m)^\*\*(?P<name>[^*：:]+)[：:]\*\*\s*$")
+SEEDANCE_TIME_RE = re.compile(
+    r"^(?P<start>\d{2}:\d{2}\.\d{3})\s*[–-]\s*(?P<end>\d{2}:\d{2}\.\d{3})"
+    r"\s*｜\s*(?P<duration>\d+(?:\.\d+)?)\s*秒$"
+)
 INVALID_ADAPTATION_STATES = {"json_missing", "contract_mismatch", "markdown_invalid"}
+CONTENT_LINES = {"pure_ai": "纯 AI 视频", "hybrid": "AI＋实拍混剪"}
+MATERIAL_TYPES = ("混剪-钩子", "混剪-CTA")
+
+
+def route_selection(payload: dict[str, Any]) -> tuple[str, str]:
+    content_line = str(payload.get("content_line") or "pure_ai")
+    material_type = str(payload.get("material_type") or "all")
+    if content_line not in CONTENT_LINES:
+        raise ValueError("未知内容线路")
+    if material_type not in ("all", *MATERIAL_TYPES):
+        raise ValueError("未知混剪类型")
+    return content_line, material_type if content_line == "hybrid" else "all"
+
+
+def route_config(content_line: str = "pure_ai", material_type: str = "all", config: dict[str, Any] | None = None) -> dict[str, Any]:
+    content_line, material_type = route_selection({"content_line": content_line, "material_type": material_type})
+    config = dict(config if config is not None else load_local_agent_config())
+    config.update(content_line=content_line, material_type=material_type)
+    if content_line == "hybrid":
+        vault = Path(os.environ.get("OPC_VAULT_ROOT") or "/__OPC_VAULT_ROOT_NOT_CONFIGURED__")
+        base = vault / "wiki" / "视频" / "AI实拍混剪"
+        root = Path(os.environ.get("HYBRID_SCRIPT_GENERATION_OUTPUT_ROOT") or base / "03复刻裂变脚本").expanduser().resolve()
+        output_base = Path(os.environ.get("HYBRID_SCRIPT_ADAPTATION_OUTPUT_ROOT") or base / "04适配脚本").expanduser().resolve()
+        config["script_adaptation_input_dir"] = str(root)
+        config["script_adaptation_output_roots"] = {target: str(output_base / target) for target in ADAPTATION_TARGET_PROFILES}
+        for target in ADAPTATION_TARGET_PROFILES:
+            if os.environ.get(f"HYBRID_{target.upper()}_SCRIPT_ROOT"):
+                config["script_adaptation_output_roots"][target] = os.environ[f"HYBRID_{target.upper()}_SCRIPT_ROOT"]
+        config["product_project_slug"] = "hybrid_script_adaptation_workspace"
+        saved = read_json_object(AGENT_SETTINGS_PATH).get("content_lines", {}).get("hybrid", {})
+        config.update({key: value for key, value in saved.items() if key in {"script_adaptation_target_model", "script_adaptation_segment_seconds"}})
+    return config
+
+
+def route_from_query(parsed: urllib.parse.ParseResult) -> tuple[str, str]:
+    query = urllib.parse.parse_qs(parsed.query)
+    return route_selection({key: query.get(key, [""])[0] for key in ("content_line", "material_type")})
+
+
+def catalog_key(kind: str, target: str, content_line: str, material_type: str) -> str:
+    return f"{kind}-{target}" if content_line == "pure_ai" else f"{kind}-{target}-hybrid-{material_type}"
+
+
+def hybrid_script_classification(path: Path, config: dict[str, Any]) -> dict[str, str]:
+    if config.get("content_line") != "hybrid":
+        return {}
+    root = script_library_root(config)
+    try:
+        relative = path.resolve().relative_to(root)
+    except (ValueError, TypeError):
+        raise ValueError("混剪脚本必须位于当前混剪脚本目录") from None
+    if len(relative.parts) < 3 or relative.parts[0] not in MATERIAL_TYPES:
+        raise ValueError("混剪脚本目录必须包含类型、产品和脚本文件")
+    material_type = relative.parts[0]
+    if config.get("material_type", "all") not in {"all", material_type}:
+        raise ValueError("所选脚本不属于当前混剪类型")
+    return {"material_type": material_type, "product_name": relative.parts[1], "relative_dir": relative.parent.as_posix()}
+
+
+def library_sources(root: Path, config: dict[str, Any]) -> list[Path]:
+    scan_root = root
+    if config.get("content_line") == "hybrid" and config.get("material_type") in MATERIAL_TYPES:
+        scan_root = root / config["material_type"]
+    return [path for path in sorted(scan_root.rglob("*.md")) if path.is_file() and ".opc" not in path.relative_to(root).parts]
+
+
+def script_group_name(path: Path, config: dict[str, Any]) -> str:
+    classification = hybrid_script_classification(path, config)
+    if classification:
+        return f"{classification['material_type']} / {classification['product_name']}"
+    return workflow.product_folder_from_script(config, path)
+
+
+def validate_script_source(path: Path, config: dict[str, Any]) -> dict[str, str]:
+    classification = hybrid_script_classification(path, config)
+    if config.get("content_line", "pure_ai") == "pure_ai":
+        root = script_library_root(config)
+        if not root or not path.resolve().is_relative_to(root):
+            raise ValueError("所选脚本不属于当前纯 AI 线路")
+    return classification
 
 
 def split_adaptation_batches(items: list[Any], batch_size: int = ADAPTATION_BATCH_SIZE) -> list[list[Any]]:
@@ -113,6 +210,9 @@ def configured_local_roots() -> list[Path]:
             if not path.is_absolute():
                 path = ROOT / path
             roots.append(path.resolve())
+    hybrid = route_config("hybrid", config=config)
+    roots.append(Path(hybrid["script_adaptation_input_dir"]))
+    roots.extend(Path(value) for value in hybrid["script_adaptation_output_roots"].values())
     return roots
 
 
@@ -146,6 +246,36 @@ def safe_root_path(value: str) -> Path:
         except ValueError:
             continue
     raise ValueError("路径不在允许的项目/脚本目录内")
+
+
+def route_local_path(value: str, content_line: str, material_type: str) -> Path:
+    content_line, material_type = route_selection({"content_line": content_line, "material_type": material_type})
+    path = safe_root_path(value)
+    settings = read_json_object(AGENT_SETTINGS_PATH)
+    shared_paths = {AGENT_SETTINGS_PATH.resolve(), AGENT_CONFIG_DIR.resolve()}
+    shared_paths.update(target_prompt_path(settings, target).resolve() for target in ADAPTATION_TARGET_PROFILES)
+    if path in shared_paths:
+        return path
+    base = load_local_agent_config()
+    for line in CONTENT_LINES:
+        config = route_config(line, "all", base)
+        roots = [(script_library_root(config), True)]
+        roots.extend((Path(value), True) for value in config.get("script_adaptation_output_roots", {}).values())
+        output_root = workflow.script_adaptation_output_root(config)
+        if output_root:
+            roots.append((output_root, True))
+        roots.append((product_project_root(config), False))
+        for root, typed in roots:
+            if not root or not path.is_relative_to(root.resolve()):
+                continue
+            if line != content_line:
+                raise ValueError("文件不属于当前内容线路")
+            if typed and line == "hybrid" and material_type in MATERIAL_TYPES:
+                relative = path.relative_to(root.resolve())
+                if not relative.parts or relative.parts[0] != material_type:
+                    raise ValueError("文件不属于当前混剪类型")
+            return path
+    raise ValueError("文件不属于当前内容线路允许访问的目录")
 
 
 def display_path(path: str | Path) -> str:
@@ -209,9 +339,10 @@ def target_profiles_for_client(settings: dict[str, Any], config: dict[str, Any])
     return profiles
 
 
-def settings_for_client() -> dict[str, Any]:
+def settings_for_client(content_line: str = "pure_ai", material_type: str = "all") -> dict[str, Any]:
     settings = read_json_object(AGENT_SETTINGS_PATH)
-    config = load_local_agent_config()
+    config = route_config(content_line, material_type)
+    settings["adaptation"] = {**settings.get("adaptation", {}), **{key: config.get(key) for key in ("script_adaptation_target_model", "script_adaptation_segment_seconds")}}
     profile = load_profile("text")
     model_settings = settings.setdefault("model", {})
     model_settings["modelmesh_base_url"] = profile["base_url"]
@@ -221,6 +352,8 @@ def settings_for_client() -> dict[str, Any]:
     prompt_path = target_prompt_path(settings, target_model)
     target_profiles = target_profiles_for_client(settings, config)
     return {
+        "content_line": config["content_line"],
+        "material_type": config["material_type"],
         "settings": settings,
         "target_profiles": target_profiles,
         "paths": {
@@ -636,7 +769,7 @@ def normalize_segmented_markdown(text: str) -> str:
 
 
 def normalize_adaptation_output(path: Path | None, target_model: str) -> bool:
-    if not path or not path.exists() or normalize_target_model(target_model) not in {"omni", "grok"}:
+    if not path or not path.exists() or normalize_target_model(target_model) not in {"omni", "seedance", "minimax", "grok"}:
         return False
     original = path.read_text(encoding="utf-8", errors="ignore")
     normalized = normalize_segmented_markdown(original)
@@ -650,6 +783,95 @@ def omni_output_validation_text(text: str, source_text: str = "") -> dict[str, A
     return segmented_markdown_output_validation_text(text, source_text, "omni")
 
 
+def seedance_output_validation_text(text: str, source_text: str = "", model_label: str = "Seedance") -> dict[str, Any]:
+    content = (text or "").strip()
+    segments = omni_segment_blocks(content)
+    if not segments:
+        return {"valid": False, "state": "markdown_invalid", "message": "缺少 # Segment 段落"}
+
+    issues: list[str] = []
+    source_duration = workflow.omni_source_duration_seconds(source_text)
+    expected_count = None
+    if source_duration is not None:
+        expected_count = max(1, int(math.ceil((source_duration - 0.001) / 15.0)))
+        if len(segments) != expected_count:
+            issues.append(
+                f"{model_label} 分段数量错误：原视频约 {source_duration:.1f}s，应为 {expected_count} 段，当前 {len(segments)} 段"
+            )
+
+    for index, (title, body) in enumerate(segments, start=1):
+        label = f"Segment {index}"
+        parsed_range = parse_time_range_seconds(title)
+        segment_duration = None
+        if not parsed_range:
+            issues.append(f"{label} 时间范围不可解析")
+        else:
+            segment_duration = parsed_range[1] - parsed_range[0]
+            if abs(parsed_range[0]) > 0.01:
+                issues.append(f"{label} 标题时间必须从 00:00.000 开始")
+            if segment_duration <= 0 or segment_duration > 15.05:
+                issues.append(f"{label} 时长必须大于 0 且不超过 15s")
+            if source_duration is not None and expected_count is not None and index <= expected_count:
+                expected_duration = 15.0 if index < expected_count else source_duration - 15.0 * (expected_count - 1)
+                if abs(segment_duration - expected_duration) > 0.05:
+                    issues.append(f"{label} 应为 {expected_duration:.1f}s，当前 {segment_duration:.1f}s")
+
+        a_heading = body.find("## A. 人物造型参考板提示词")
+        b_heading = body.find("## B. 故事板图片提示词")
+        if a_heading < 0 or b_heading < 0 or b_heading <= a_heading:
+            issues.append(f"{label} 缺少按顺序排列的 A 区和 B 区")
+            continue
+        a_body = body[a_heading:b_heading]
+        positions = [a_body.find(field) for field in ("角色ID：", "生成方式：", "参考来源：")]
+        if any(position < 0 for position in positions) or positions != sorted(positions):
+            issues.append(f"{label} A 区必须依次包含角色ID、生成方式和参考来源")
+
+        b_body = body[b_heading:]
+        shots = list(SEEDANCE_SHOT_RE.finditer(b_body))
+        if not shots:
+            issues.append(f"{label} B 区没有可识别的 {model_label} 镜头")
+            continue
+        if [int(shot.group("number")) for shot in shots] != list(range(1, len(shots) + 1)):
+            issues.append(f"{label} {model_label} 镜头编号必须从 01 开始连续递增")
+
+        previous_end = 0.0
+        for shot_index, shot in enumerate(shots):
+            shot_number = int(shot.group("number"))
+            shot_block = b_body[
+                shot.end() : shots[shot_index + 1].start() if shot_index + 1 < len(shots) else len(b_body)
+            ]
+            fields = list(SEEDANCE_FIELD_RE.finditer(shot_block))
+            if [field.group("name").strip() for field in fields] != list(SEEDANCE_FIELDS):
+                issues.append(f"{label} 镜头 {shot_number:02d} 必须恰好按顺序包含 7 个字段")
+                continue
+            values = []
+            for field_index, field in enumerate(fields):
+                value_end = fields[field_index + 1].start() if field_index + 1 < len(fields) else len(shot_block)
+                values.append(re.sub(r"\n?---\s*$", "", shot_block[field.end() : value_end]).strip())
+            if any(not value for value in values):
+                issues.append(f"{label} 镜头 {shot_number:02d} 的 7 个字段内容均不能为空")
+                continue
+            time_match = SEEDANCE_TIME_RE.fullmatch(values[-1].splitlines()[0].strip())
+            if not time_match:
+                issues.append(f"{label} 镜头 {shot_number:02d} 时间格式不正确")
+                continue
+            start = parse_time_value(time_match.group("start"))
+            end = parse_time_value(time_match.group("end"))
+            marked_duration = float(time_match.group("duration"))
+            if start is None or end is None or end <= start or abs(start - previous_end) > 0.002:
+                issues.append(f"{label} 镜头 {shot_number:02d} 时间必须连续且结束晚于开始")
+                continue
+            if abs(marked_duration - (end - start)) > 0.002:
+                issues.append(f"{label} 镜头 {shot_number:02d} 标注时长与起止时间不一致")
+            previous_end = end
+        if segment_duration is not None and shots and abs(previous_end - segment_duration) > 0.002:
+            issues.append(f"{label} 最后一个镜头结束时间必须与 Segment 标题一致")
+
+    if issues:
+        return {"valid": False, "state": "markdown_invalid", "message": "；".join(dict.fromkeys(issues))}
+    return {"valid": True, "state": "done", "message": "已适配"}
+
+
 def adaptation_output_validation(
     path: Path | None,
     target_model: str = "veo",
@@ -660,6 +882,12 @@ def adaptation_output_validation(
         return {"valid": False, "state": "todo", "message": "未适配"}
     text = path.read_text(encoding="utf-8", errors="ignore")
     normalized_target = normalize_target_model(target_model)
+    if normalized_target in {"seedance", "minimax"}:
+        return seedance_output_validation_text(
+            text,
+            read_optional_text(source_path),
+            ADAPTATION_TARGET_PROFILES[normalized_target]["label"],
+        )
     if normalized_target in {"omni", "grok"}:
         return segmented_markdown_output_validation_text(
             text,
@@ -817,6 +1045,8 @@ def reusable_adaptation_output(
 ) -> bool:
     if not validation.get("valid") or not output_path.exists():
         return False
+    if adaptation_freshness(output_path, source_path, status_record=status_record)["state"] == "stale":
+        return False
     saved_fingerprint = str(status_record.get("request_fingerprint") or "")
     if saved_fingerprint:
         return saved_fingerprint == request_fingerprint
@@ -824,6 +1054,21 @@ def reusable_adaptation_output(
     if source.exists() and source.is_file():
         return output_path.stat().st_mtime_ns >= source.stat().st_mtime_ns
     return str(status_record.get("status") or "") == "completed"
+
+
+def source_adaptation_request_fingerprint(path: Path, config: dict[str, Any], script_text: str) -> str:
+    fingerprint_config = {**config, "script_adaptation_input_path": "input.md"}
+    if not str(config.get("script_adaptation_target_language") or "").strip():
+        country = workflow.parse_script_filename(path.name).get("country", "")
+        language = workflow.COUNTRY_DEFAULT_LANGUAGES.get(str(country).upper(), "")
+        if language:
+            fingerprint_config["script_adaptation_target_language"] = language
+    return adaptation_request_fingerprint(
+        fingerprint_config,
+        script_text.strip(),
+        normalize_target_model(config.get("script_adaptation_target_model")),
+        config.get("script_adaptation_segment_seconds"),
+    )
 
 
 def repair_context_excerpt(content: str, validation_message: str, max_chars: int = ADAPTATION_REPAIR_CONTEXT_CHARS) -> str:
@@ -1062,8 +1307,11 @@ def script_file_payload(
     target_model = normalize_target_model(config.get("script_adaptation_target_model"))
     output_root = workflow.script_adaptation_output_root(config)
     product_folder = workflow.product_folder_from_script(config, path)
+    classification = hybrid_script_classification(path, config)
+    if classification:
+        product_folder = classification["product_name"]
     output_stem = adaptation_output_stem(config, path.name, target_model)
-    output_path = output_root / product_folder / f"{output_stem}.md" if output_root else None
+    output_path = output_root / classification.get("relative_dir", product_folder) / f"{output_stem}.md" if output_root else None
     output_validation = adaptation_output_validation(
         output_path,
         target_model,
@@ -1082,6 +1330,18 @@ def script_file_payload(
         path.as_posix(),
         status_log=status_log,
     )
+    if output_path and output_path.is_file():
+        freshness = adaptation_freshness(output_path, path, status_record=status_record)
+        saved_fingerprint = str(status_record.get("request_fingerprint") or "")
+        request_changed = bool(saved_fingerprint) and saved_fingerprint != source_adaptation_request_fingerprint(
+            path, config, path.read_text(encoding="utf-8", errors="ignore")
+        )
+        if freshness["state"] == "stale" or request_changed:
+            output_validation = {
+                "valid": False,
+                "state": "stale",
+                "message": "源脚本或适配配置已更新，待重新适配",
+            }
     batch_meta = script_batch_metadata(path, product_folder, status_record, stat.st_mtime)
     adapted = bool(output_validation["valid"])
     retirement = retired_model_record(
@@ -1096,6 +1356,9 @@ def script_file_payload(
         "path": path.as_posix(),
         "relative_path": relative,
         "product": product_folder,
+        "content_line": config.get("content_line", "pure_ai"),
+        "material_type": classification.get("material_type", ""),
+        "group_name": script_group_name(path, config),
         "adaptation_type": parsed_name.get("adaptation_type", ""),
         "country": parsed_name.get("country", ""),
         "username": parsed_name.get("username", ""),
@@ -1124,10 +1387,18 @@ def script_scan_signature(path: Path, config: dict[str, Any], root: Path | None 
     stat = path.stat()
     source_root = root or script_library_root(config) or path.parent
     target_model = normalize_target_model(config.get("script_adaptation_target_model"))
+    classification = hybrid_script_classification(path, config)
+    product_folder = classification.get("product_name") or workflow.product_folder_from_script(config, path)
+    output_root = workflow.script_adaptation_output_root(config)
+    output_path = output_root / classification.get("relative_dir", product_folder) / f"{adaptation_output_stem(config, path.name, target_model)}.md" if output_root else None
+    source_text = path.read_text(encoding="utf-8", errors="ignore")
     identity = [
+        "adaptation-freshness-v1",
         path.as_posix(),
         stat.st_mtime_ns,
         stat.st_size,
+        content_fingerprint(source_text),
+        source_adaptation_request_fingerprint(path, config, source_text),
         target_model,
         segment_seconds_for_target(
             config.get("script_adaptation_target_model"),
@@ -1143,6 +1414,15 @@ def script_scan_signature(path: Path, config: dict[str, Any], root: Path | None 
             )
         ),
     ]
+    if output_path:
+        for dependency in (output_path, adaptation_provenance_path(output_path), output_path.parent / ADAPTATION_STATUS_LOG_NAME):
+            dependency_stat = dependency.stat() if dependency.is_file() else None
+            identity.append([
+                dependency.as_posix(),
+                dependency_stat.st_mtime_ns if dependency_stat else None,
+                dependency_stat.st_size if dependency_stat else None,
+                file_fingerprint(dependency) if dependency_stat and dependency.name != ADAPTATION_STATUS_LOG_NAME else "",
+            ])
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
@@ -1325,8 +1605,8 @@ def product_payload_from_records(product_name: str, product_path: Path, scripts:
     }
 
 
-def list_product_scripts(target_model: str | None = None) -> dict[str, Any]:
-    config = load_local_agent_config()
+def list_product_scripts(target_model: str | None = None, content_line: str = "pure_ai", material_type: str = "all") -> dict[str, Any]:
+    config = route_config(content_line, material_type)
     if target_model:
         config["script_adaptation_target_model"] = normalize_target_model(target_model)
         config["script_adaptation_segment_seconds"] = segment_seconds_for_target(
@@ -1357,10 +1637,8 @@ def list_product_scripts(target_model: str | None = None) -> dict[str, Any]:
     config["_adaptation_retirements"] = load_adaptation_retirements(root)
     grouped_files: dict[str, list[Path]] = {}
     group_paths: dict[str, Path] = {}
-    for script_path in sorted(root.rglob("*.md"), key=lambda item: item.relative_to(root).as_posix()):
-        if not script_path.is_file():
-            continue
-        product_name = workflow.product_folder_from_script(config, script_path)
+    for script_path in library_sources(root, config):
+        product_name = script_group_name(script_path, config)
         grouped_files.setdefault(product_name, []).append(script_path)
         group_paths.setdefault(product_name, script_path.parent)
 
@@ -1393,19 +1671,19 @@ def list_product_scripts(target_model: str | None = None) -> dict[str, Any]:
     return payload
 
 
-def list_product_scripts_incremental(target_model: str | None = None) -> dict[str, Any]:
+def list_product_scripts_incremental(target_model: str | None = None, content_line: str = "pure_ai", material_type: str = "all") -> dict[str, Any]:
     target = normalize_target_model(target_model)
-    config = load_local_agent_config()
+    config = route_config(content_line, material_type)
     config["script_adaptation_target_model"] = target
     config["script_adaptation_segment_seconds"] = segment_seconds_for_target(
         target,
         config.get("script_adaptation_segment_seconds"),
     )
     root = script_library_root(config)
-    snapshot = load_snapshot("script-adaptation", f"scripts-{target}")
+    snapshot = load_snapshot("script-adaptation", catalog_key("scripts", target, content_line, material_type))
     previous_payload = snapshot.get("payload", {}) if snapshot else {}
     if previous_payload.get("scan_state", {}).get("schema_version") != 2:
-        payload = list_product_scripts(target)
+        payload = list_product_scripts(target, content_line, material_type)
         payload.setdefault(
             "scan_state",
             {"schema_version": 2, "scanned": 0, "cold_reused": 0, "hot": 0, "cold": 0},
@@ -1431,11 +1709,7 @@ def list_product_scripts_incremental(target_model: str | None = None) -> dict[st
         for script in product.get("scripts", [])
         if isinstance(script, dict)
     ]
-    sources = [
-        path
-        for path in sorted(root.rglob("*.md"), key=lambda item: item.relative_to(root).as_posix())
-        if path.is_file()
-    ]
+    sources = library_sources(root, config)
     status_logs: dict[Path, dict[str, Any]] = {}
     records, stats = incremental_records(
         previous_items,
@@ -1448,7 +1722,7 @@ def list_product_scripts_incremental(target_model: str | None = None) -> dict[st
     grouped: dict[str, list[dict[str, Any]]] = {}
     paths: dict[str, Path] = {}
     for record in records:
-        product_name = str(record.get("product") or "未分类")
+        product_name = str(record.get("group_name") or record.get("product") or "未分类")
         grouped.setdefault(product_name, []).append(record)
         paths.setdefault(product_name, Path(str(record.get("path") or root)).parent)
     products = [product_payload_from_records(name, paths[name], grouped[name]) for name in sorted(grouped)]
@@ -1476,9 +1750,10 @@ def list_product_scripts_incremental(target_model: str | None = None) -> dict[st
 
 
 def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    content_line, material_type = route_selection(payload)
     settings = read_json_object(AGENT_SETTINGS_PATH)
     model = settings.setdefault("model", {})
-    adaptation = settings.setdefault("adaptation", {})
+    adaptation = settings.setdefault("adaptation", {}) if content_line == "pure_ai" else settings.setdefault("content_lines", {}).setdefault("hybrid", {})
 
     set_runtime_overrides(
         "text",
@@ -1512,7 +1787,7 @@ def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     AGENT_SETTINGS_PATH.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return settings_for_client()
+    return settings_for_client(content_line, material_type)
 
 
 def build_overrides(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1588,6 +1863,8 @@ def adaptation_runtime_id(script: dict[str, str], target_model: str) -> str:
             str(script.get("source_path") or ""),
             str(script.get("filename") or ""),
             normalize_target_model(target_model),
+            str(script.get("content_line") or "pure_ai"),
+            str(script.get("material_type") or ""),
         )
     )
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
@@ -1655,13 +1932,15 @@ def changed_output_files(before: dict[Path, tuple[float, int]], output_dir: Path
     return sorted(changed, key=lambda path: path.stat().st_mtime)
 
 
-def adaptation_output_roots(target_model: str | None = None) -> list[Path]:
+def adaptation_output_roots(target_model: str | None = None, content_line: str = "pure_ai", material_type: str = "all") -> list[Path]:
     agent = ScriptAdaptationAgent()
-    config = agent.load_stage_config("adapt")
+    config = route_config(content_line, material_type, agent.load_stage_config("adapt"))
     if target_model:
         config["script_adaptation_target_model"] = normalize_target_model(target_model)
     roots: list[Path] = []
     external_root = workflow.script_adaptation_output_root(config)
+    if external_root and content_line == "hybrid" and material_type in MATERIAL_TYPES:
+        external_root = external_root / material_type
     if external_root:
         roots.append(external_root)
     if external_root and external_root.exists():
@@ -1679,12 +1958,14 @@ def adaptation_output_roots(target_model: str | None = None) -> list[Path]:
     return roots
 
 
-def list_adaptation_outputs(target_model: str | None = None) -> dict[str, Any]:
+def list_adaptation_outputs(target_model: str | None = None, content_line: str = "pure_ai", material_type: str = "all") -> dict[str, Any]:
     outputs: list[dict[str, Any]] = []
     seen: set[Path] = set()
-    for root in adaptation_output_roots(target_model):
+    for root in adaptation_output_roots(target_model, content_line, material_type):
         for path in root.rglob("*"):
             if not path.is_file() or path.suffix.lower() not in {".md", ".json", ".csv"}:
+                continue
+            if path.name.endswith(".provenance.json"):
                 continue
             resolved = path.resolve()
             if resolved in seen:
@@ -1700,7 +1981,7 @@ def list_adaptation_outputs(target_model: str | None = None) -> dict[str, Any]:
         ),
         reverse=True,
     )
-    roots = adaptation_output_roots(target_model)
+    roots = adaptation_output_roots(target_model, content_line, material_type)
     active_root = Path(outputs[0]["path"]).parent if outputs else (roots[0] if roots else AGENT_CONFIG_DIR)
     if outputs:
         active_root = safe_root_path(str(active_root))
@@ -1710,9 +1991,9 @@ def list_adaptation_outputs(target_model: str | None = None) -> dict[str, Any]:
     }
 
 
-def cached_product_scripts(target_model: str | None = None, *, refresh: bool = False, full: bool = False) -> dict[str, Any]:
+def cached_product_scripts(target_model: str | None = None, *, refresh: bool = False, full: bool = False, content_line: str = "pure_ai", material_type: str = "all") -> dict[str, Any]:
     target = normalize_target_model(target_model)
-    config = load_local_agent_config()
+    config = route_config(content_line, material_type)
     root = script_library_root(config)
     empty = lambda: {
         "root": root.as_posix() if root else "",
@@ -1725,10 +2006,69 @@ def cached_product_scripts(target_model: str | None = None, *, refresh: bool = F
         "products": [],
     }
     if refresh:
-        builder = (lambda: list_product_scripts(target)) if full else (lambda: list_product_scripts_incremental(target))
-        return refresh_snapshot("script-adaptation", f"scripts-{target}", builder)
-    payload = cached_or_empty("script-adaptation", f"scripts-{target}", empty)
+        builder = (lambda: list_product_scripts(target, content_line, material_type)) if full else (lambda: list_product_scripts_incremental(target, content_line, material_type))
+        return refresh_snapshot("script-adaptation", catalog_key("scripts", target, content_line, material_type), builder)
+    payload = cached_or_empty("script-adaptation", catalog_key("scripts", target, content_line, material_type), empty)
+    config["script_adaptation_target_model"] = target
+    config["script_adaptation_segment_seconds"] = segment_seconds_for_target(target, config.get("script_adaptation_segment_seconds"))
+    payload = overlay_script_revisions(payload, root, config)
     return overlay_retired_scripts(payload, root, target)
+
+
+def overlay_script_revisions(payload: dict[str, Any], root: Path | None, config: dict[str, Any]) -> dict[str, Any]:
+    if not root or not payload.get("products"):
+        return payload
+    config = {**config, "_adaptation_retirements": load_adaptation_retirements(root)}
+    status_logs: dict[Path, dict[str, Any]] = {}
+    products: list[dict[str, Any]] = []
+    checked = 0
+    reused = 0
+    for product in payload["products"]:
+        records: list[dict[str, Any]] = []
+        for script in product.get("scripts") or []:
+            path = Path(str(script.get("path") or ""))
+            if not script.get("path") or not path.resolve().is_relative_to(root):
+                records.append(script)
+                continue
+            checked += 1
+            if path.is_file():
+                signature = script_scan_signature(path, config, root)
+                if script.get("scan_signature") == signature:
+                    reused += 1
+                    records.append(script)
+                else:
+                    records.append(indexed_script_file_payload(path, root, config, status_logs))
+            else:
+                records.append({
+                    **script,
+                    "adapted": False,
+                    "adaptation_state": "todo",
+                    "adaptation_message": "来源脚本不存在，请重新扫描脚本库",
+                    "adapted_output_path": "",
+                    "temperature": "hot",
+                })
+        products.append(product_payload_from_records(str(product.get("name") or ""), Path(str(product.get("path") or root)), records))
+    records = [script for product in products for script in product["scripts"]]
+    adapted_count = sum(bool(script.get("adapted")) for script in records)
+    retired_count = sum(bool(script.get("retired")) for script in records)
+    return {
+        **payload,
+        "products": products,
+        "total_count": len(records),
+        "adapted_count": adapted_count,
+        "retired_count": retired_count,
+        "invalid_count": sum(script.get("adaptation_state") in INVALID_ADAPTATION_STATES for script in records),
+        "unused_count": len(records) - adapted_count - retired_count,
+        "scan_state": {
+            "schema_version": 2,
+            "mode": "known_revision_check",
+            "scanned": 0,
+            "checked": checked,
+            "cold_reused": reused,
+            "hot": len(records) - adapted_count - retired_count,
+            "cold": adapted_count + retired_count,
+        },
+    }
 
 
 def overlay_retired_scripts(payload: dict[str, Any], root: Path | None, target_model: str) -> dict[str, Any]:
@@ -1737,7 +2077,7 @@ def overlay_retired_scripts(payload: dict[str, Any], root: Path | None, target_m
     registry = load_adaptation_retirements(root)
 
     def apply(script: dict[str, Any], product_name: str) -> None:
-        source = root / product_name / str(script.get("name") or "")
+        source = Path(script["path"]) if script.get("path") else root / product_name / str(script.get("name") or "")
         retired = bool(retired_model_record(root, source, target_model, registry))
         script["retired"] = retired
         if retired:
@@ -1771,12 +2111,12 @@ def overlay_retired_scripts(payload: dict[str, Any], root: Path | None, target_m
     return payload
 
 
-def cached_adaptation_outputs(target_model: str | None = None, *, refresh: bool = False) -> dict[str, Any]:
+def cached_adaptation_outputs(target_model: str | None = None, *, refresh: bool = False, content_line: str = "pure_ai", material_type: str = "all") -> dict[str, Any]:
     target = normalize_target_model(target_model)
     empty = lambda: {"root": "", "outputs": []}
     if refresh:
-        return refresh_snapshot("script-adaptation", f"outputs-{target}", lambda: list_adaptation_outputs(target))
-    return cached_or_empty("script-adaptation", f"outputs-{target}", empty)
+        return refresh_snapshot("script-adaptation", catalog_key("outputs", target, content_line, material_type), lambda: list_adaptation_outputs(target, content_line, material_type))
+    return cached_or_empty("script-adaptation", catalog_key("outputs", target, content_line, material_type), empty)
 
 
 def open_local_path(value: str) -> dict[str, str]:
@@ -1900,9 +2240,11 @@ class AgentWebJob:
             }
 
     def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        content_line, material_type = route_selection(payload)
+        payload = {**payload, "_route_config": route_config(content_line, material_type)}
         selected_scripts = self.selected_scripts(payload)
         target_models = self.selected_target_models(payload)
-        config = load_local_agent_config()
+        config = payload["_route_config"]
         root = script_library_root(config)
         if root:
             registry = load_adaptation_retirements(root)
@@ -1971,7 +2313,7 @@ class AgentWebJob:
         explicit = str(payload.get("adaptation_batch_key") or payload.get("batch_id") or payload.get("run_id") or "").strip()
         if explicit:
             return explicit
-        config = load_local_agent_config()
+        config = payload.get("_route_config") or route_config(*route_selection(payload))
         product_names = sorted(
             {
                 workflow.product_folder_from_script(config, script.get("source_path") or script.get("filename") or "")
@@ -1988,7 +2330,7 @@ class AgentWebJob:
     def script_identity(self, script: dict[str, str]) -> str:
         target_model = normalize_target_model(script.get("target_model"))
         script_key = str(script.get("source_path") or script.get("filename") or "").strip()
-        return f"{target_model}::{script_key}" if script_key else ""
+        return f"{script.get('content_line', 'pure_ai')}::{script.get('material_type', '')}::{target_model}::{script_key}" if script_key else ""
 
     def active_task_keys_locked(self) -> set[str]:
         active_statuses = {"waiting", "running", "retrying", "completed"}
@@ -2126,6 +2468,8 @@ class AgentWebJob:
                         "batch_index": batch_index,
                         "filename": script["filename"],
                         "source_path": script.get("source_path", ""),
+                        "content_line": script.get("content_line", "pure_ai"),
+                        "material_type": script.get("material_type", ""),
                         "target_model": normalize_target_model(script.get("target_model")),
                         "adaptation_batch_key": script.get("adaptation_batch_key", ""),
                         "status": "waiting",
@@ -2226,6 +2570,8 @@ class AgentWebJob:
 
     def selected_scripts(self, payload: dict[str, Any]) -> list[dict[str, str]]:
         scripts: list[dict[str, str]] = []
+        content_line, material_type = route_selection(payload)
+        config = payload.get("_route_config") or route_config(content_line, material_type)
         raw_paths = payload.get("script_paths")
         if isinstance(raw_paths, list):
             for raw_path in raw_paths:
@@ -2233,6 +2579,7 @@ class AgentWebJob:
                 if not path.exists() or not path.is_file():
                     raise RuntimeError(f"脚本文档不存在: {display_path(path)}")
                 script_filename = validate_markdown_filename(path.name)
+                classification = validate_script_source(path, config)
                 script_text = path.read_text(encoding="utf-8", errors="ignore").strip()
                 if not script_text:
                     raise RuntimeError(f"脚本文档为空: {script_filename}")
@@ -2241,6 +2588,8 @@ class AgentWebJob:
                         "text": script_text,
                         "filename": script_filename,
                         "source_path": path.as_posix(),
+                        "content_line": content_line,
+                        "material_type": classification.get("material_type", ""),
                     }
                 )
 
@@ -2251,11 +2600,15 @@ class AgentWebJob:
         script_filename = validate_markdown_filename(str(payload.get("script_filename") or ""))
         if not script_text:
             raise RuntimeError("请先选择并读取一个 .md 格式的产品视频脚本文档")
+        source_path = safe_root_path(str(payload.get("script_source_path") or script_filename))
+        classification = validate_script_source(source_path, config)
         return [
             {
                 "text": script_text,
                 "filename": script_filename,
-                "source_path": str(payload.get("script_source_path") or script_filename),
+                "source_path": str(source_path),
+                "content_line": content_line,
+                "material_type": classification.get("material_type", ""),
             }
         ]
 
@@ -2269,7 +2622,7 @@ class AgentWebJob:
         attempt: int,
     ) -> tuple[Path, list[dict[str, Any]]]:
         script_filename = script["filename"]
-        config = agent.load_stage_config("adapt")
+        config = dict(payload["_route_config"]) if "_route_config" in payload else route_config(*route_selection(payload), config=agent.load_stage_config("adapt"))
         effective_payload = dict(payload)
         script_target_model = normalize_target_model(script.get("target_model") or effective_payload.get("script_adaptation_target_model"))
         effective_payload["script_adaptation_target_model"] = script_target_model
@@ -2283,7 +2636,7 @@ class AgentWebJob:
         script_text = script["text"]
         target_model = normalize_target_model(config.get("script_adaptation_target_model"))
         config["script_adaptation_target_model"] = target_model
-        if target_model in {"omni", "grok"}:
+        if target_model in {"omni", "seedance", "minimax", "grok"}:
             workflow.require_omni_source_structure(script_text)
         config["script_adaptation_segment_seconds"] = segment_seconds_for_target(
             target_model,
@@ -2300,9 +2653,14 @@ class AgentWebJob:
         source_id = adaptation_output_stem(config, script_filename, target_model)
         source_anchor = script["source_path"] or script_filename
         product_folder = workflow.product_folder_from_script(config, source_anchor)
+        classification = hybrid_script_classification(Path(source_anchor), config)
+        if classification:
+            product_folder = classification["product_name"]
+            overrides["script_adaptation_output_relative_dir"] = classification["relative_dir"]
         script_path = adaptation_runtime_input_path(config, script, target_model)
         script_path.write_text(script_text.rstrip() + "\n", encoding="utf-8")
         overrides["script_adaptation_input_path"] = str(script_path)
+        overrides["script_adaptation_source_path"] = str(source_anchor)
         overrides["script_adaptation_output_stem"] = source_id
         overrides["script_adaptation_product_folder"] = product_folder
 
@@ -2322,7 +2680,13 @@ class AgentWebJob:
             target_model,
             output_config.get("script_adaptation_segment_seconds"),
         )
-        normalize_adaptation_output(expected_md, target_model)
+        existing_freshness = adaptation_freshness(
+            expected_md,
+            script.get("source_path") or script_path,
+            status_record=previous_status,
+        )
+        if existing_freshness["state"] != "stale":
+            normalize_adaptation_output(expected_md, target_model)
         existing_validation = adaptation_output_validation(
             expected_md,
             target_model,
@@ -2336,6 +2700,7 @@ class AgentWebJob:
             request_fingerprint,
             script.get("source_path", ""),
         ):
+            write_adaptation_provenance(expected_md, script.get("source_path") or script_path, script_text)
             write_adaptation_status(
                 output_dir,
                 expected_md.name,
@@ -2347,6 +2712,8 @@ class AgentWebJob:
                     "output_path": expected_md.as_posix(),
                     "target_model": target_model,
                     "request_fingerprint": request_fingerprint,
+                    "source_sha256": content_fingerprint(script_text),
+                    "adaptation_sha256": file_fingerprint(expected_md),
                     "reused": True,
                     "message": "复用已有适配结果，未调用模型",
                 },
@@ -2377,6 +2744,8 @@ class AgentWebJob:
             "has_country_format": bool(parsed_name.get("has_country_format")),
             "target_model": target_model,
             "request_fingerprint": request_fingerprint,
+            "content_line": config.get("content_line", "pure_ai"),
+            "material_type": classification.get("material_type", ""),
             "attempt": attempt,
             "max_attempts": ADAPTATION_QC_MAX_ATTEMPTS,
             "message": adaptation_status_label(task_status),
@@ -2497,6 +2866,7 @@ class AgentWebJob:
             )
             raise JobCancelled("用户终止任务")
 
+        write_adaptation_provenance(expected_md, script.get("source_path") or script_path, script_text)
         write_adaptation_status(
             output_dir,
             expected_md.name,
@@ -2505,6 +2875,8 @@ class AgentWebJob:
                 "status": "completed",
                 "message": "输出质检通过",
                 "reused": False,
+                "source_sha256": content_fingerprint(script_text),
+                "adaptation_sha256": file_fingerprint(expected_md),
                 "validation_state": output_validation["state"],
                 "validation_message": output_validation["message"],
             },
@@ -2635,11 +3007,12 @@ class AgentWebJob:
 
 
 JOB = AgentWebJob()
+JOBS = {"pure_ai": JOB, "hybrid": AgentWebJob()}
 
 
 def inspect_payload(payload: dict[str, Any]) -> dict[str, Any]:
     agent = ScriptAdaptationAgent()
-    overrides = build_overrides(payload)
+    overrides = {**route_config(*route_selection(payload)), **build_overrides(payload)}
     target_model = normalize_target_model(overrides.get("script_adaptation_target_model"))
     overrides["script_adaptation_prompt_path"] = str(target_prompt_path(read_json_object(AGENT_SETTINGS_PATH), target_model))
     report = agent.inspect("adapt", overrides)
@@ -3493,6 +3866,8 @@ HTML = r"""<!doctype html>
       text-align:right;
     }
     .muted { color:var(--muted); }
+    .statusBar select { width:auto; max-width:180px; }
+    .statusBar select[hidden] { display:none; }
     @media (max-width: 980px) {
       main { grid-template-columns:300px 1fr; }
       section.result { grid-column:1 / -1; }
@@ -3518,6 +3893,9 @@ HTML = r"""<!doctype html>
       <div class="sub">成品脚本 · 多模型适配 · 本地归档</div>
     </div>
     <div class="statusBar">
+      <label for="contentLine">内容线路</label>
+      <select id="contentLine"><option value="pure_ai">纯 AI 视频</option><option value="hybrid">AI＋实拍混剪</option></select>
+      <select id="materialType" aria-label="混剪类型" hidden><option value="all">全部类型</option><option value="混剪-钩子">钩子</option><option value="混剪-CTA">CTA</option></select>
       <span id="apiBadge" class="badge">API Key</span>
       <span id="jobBadge" class="badge">空闲</span>
       <span id="configBadge" class="badge">agent_config</span>
@@ -3547,6 +3925,14 @@ HTML = r"""<!doctype html>
               <label class="radioOption">
                 <input type="checkbox" name="script_adaptation_target_model" value="omni" />
                 <span>Omni</span>
+              </label>
+              <label class="radioOption">
+                <input type="checkbox" name="script_adaptation_target_model" value="seedance" />
+                <span>Seedance</span>
+              </label>
+              <label class="radioOption">
+                <input type="checkbox" name="script_adaptation_target_model" value="minimax" />
+                <span>Minimax</span>
               </label>
               <label class="radioOption">
                 <input type="checkbox" name="script_adaptation_target_model" value="grok" />
@@ -3673,9 +4059,17 @@ HTML = r"""<!doctype html>
     let currentJobRunning = false;
     let modalFilePath = '';
     const $ = (id) => document.getElementById(id);
+    const initialRoute = new URLSearchParams(location.search);
+    let contentLine = initialRoute.get('content_line') === 'hybrid' ? 'hybrid' : 'pure_ai';
+    let materialType = ['混剪-钩子','混剪-CTA'].includes(initialRoute.get('material_type')) ? initialRoute.get('material_type') : 'all';
 
     async function api(path, options={}) {
-      const res = await fetch(path, {
+      const routeKey = `${contentLine}:${materialType}`;
+      const url = new URL(path, location.origin);
+      url.searchParams.set('content_line', contentLine);
+      url.searchParams.set('material_type', materialType);
+      if (options.body) options = {...options, body:JSON.stringify({...JSON.parse(options.body), content_line:contentLine, material_type:materialType})};
+      const res = await fetch(url, {
         headers: {'Content-Type':'application/json'},
         ...options
       });
@@ -3683,12 +4077,38 @@ HTML = r"""<!doctype html>
       let data = {};
       try { data = text ? JSON.parse(text) : {}; } catch { data = {error:text}; }
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (routeKey !== `${contentLine}:${materialType}`) throw new Error('线路已切换，请以当前线路显示为准');
       return data;
+    }
+
+    async function changeContentLine() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = null;
+      contentLine = $('contentLine').value;
+      materialType = contentLine === 'hybrid' ? $('materialType').value : 'all';
+      $('materialType').hidden = contentLine !== 'hybrid';
+      selectedScripts.clear();
+      knownScripts.clear();
+      knownProducts = [];
+      currentProductName = '';
+      selectedScriptFilename = selectedScriptText = selectedScriptPath = '';
+      currentJobRunning = false;
+      taskStatusMap.clear();
+      $('preview').style.display = 'none';
+      $('products').innerHTML = '<div class="muted">正在读取当前线路…</div>';
+      renderOutputs([]);
+      const url = new URL(location.href);
+      url.searchParams.set('content_line', contentLine);
+      url.searchParams.set('material_type', materialType);
+      history.replaceState(null, '', url);
+      await loadState();
     }
 
     function collectPayload() {
       const targetModels = selectedTargetModels();
       return {
+        content_line: contentLine,
+        material_type: materialType,
         script_text: selectedScriptText,
         script_filename: selectedScriptFilename,
         script_source_path: selectedScriptPath,
@@ -3746,7 +4166,7 @@ HTML = r"""<!doctype html>
 
     function targetModelLabel(targetModel = currentTargetModel()) {
       const profile = targetProfiles[targetModel] || {};
-      const fallback = { veo:'Veo', omni:'Omni', grok:'Grok' };
+      const fallback = { veo:'Veo', omni:'Omni', seedance:'Seedance', minimax:'Minimax', grok:'Grok' };
       return profile.label || fallback[targetModel] || targetModel;
     }
 
@@ -3756,12 +4176,13 @@ HTML = r"""<!doctype html>
       if (script.adaptation_state === 'json_missing') return `${modelLabel} 缺 JSON`;
       if (script.adaptation_state === 'contract_mismatch') return `${modelLabel} 结构不一致`;
       if (script.adaptation_state === 'markdown_invalid') return `${modelLabel} 结构异常`;
+      if (script.adaptation_state === 'stale') return `${modelLabel} 待重新适配`;
       return script.adapted ? `${modelLabel} 已适配` : `${modelLabel} 未适配`;
     }
 
     function segmentSecondsForTargetModel(targetModel = currentTargetModel()) {
       if (targetModel === 'grok') return grokSegmentSeconds();
-      return Number((targetProfiles[targetModel] || {}).segment_seconds || (targetModel === 'grok' ? 30 : targetModel === 'omni' ? 10 : 8));
+      return Number((targetProfiles[targetModel] || {}).segment_seconds || (targetModel === 'grok' ? 30 : ['seedance', 'minimax'].includes(targetModel) ? 15 : targetModel === 'omni' ? 10 : 8));
     }
 
     function syncSegmentSecondsDisplay() {
@@ -3815,7 +4236,9 @@ HTML = r"""<!doctype html>
       $('libraryTitle').textContent = `产品脚本库 · 共 ${data.total_count || 0} · 已适配 ${data.adapted_count || 0} · 已淘汰 ${data.retired_count || 0} · 待处理 ${data.unused_count || 0} · 异常 ${data.invalid_count || 0}`;
       const scanState = data.scan_state || {};
       $('libraryRoot').textContent = data.root
-        ? `扫描目录已配置 · 本次检查 ${Number(scanState.scanned || 0)} · 复用冷数据 ${Number(scanState.cold_reused || 0)}`
+        ? scanState.mode === 'known_revision_check'
+          ? `已核对 ${Number(scanState.checked || 0)} 个已收录脚本 · 新脚本请点击扫描`
+          : `扫描目录已配置 · 本次检查 ${Number(scanState.scanned || 0)} · 复用冷数据 ${Number(scanState.cold_reused || 0)}`
         : '未配置输入目录';
       if (!products.length) {
         $('products').innerHTML = '<div class="muted">未找到 .md 脚本</div>';
@@ -3896,7 +4319,7 @@ HTML = r"""<!doctype html>
 
     function renderScriptItem(script) {
       return `
-        <label class="scriptItem ${script.adapted || script.retired ? 'used' : invalidAdaptationState(script.adaptation_state) ? 'failed' : ''}" data-script-path="${escapeHtml(script.path)}" data-script-name="${escapeHtml(script.name)}">
+        <label class="scriptItem ${script.adapted || script.retired ? 'used' : invalidAdaptationState(script.adaptation_state) ? 'failed' : ''}" data-script-path="${escapeHtml(script.path)}" data-script-name="${escapeHtml(script.name)}" data-adaptation-state="${escapeHtml(script.adaptation_state || '')}">
           <span class="scriptItemMain">
             <input type="checkbox" class="scriptCheck" data-script-path="${escapeHtml(script.path)}" ${selectedScripts.has(script.path) ? 'checked' : ''} ${script.retired ? 'disabled' : ''} />
             <span class="scriptName" title="${escapeHtml(script.name)}">${escapeHtml(script.name || '')}</span>
@@ -4168,7 +4591,7 @@ HTML = r"""<!doctype html>
           }
           syncSegmentSecondsDisplay();
           updateSelectedScriptInfo();
-          refreshScripts().catch(err => {
+          refreshScripts(true).catch(err => {
             renderChecks([{level:'error', message:'脚本库刷新失败', detail:err.message}]);
           });
           refreshOutputs().catch(err => {
@@ -4250,10 +4673,18 @@ HTML = r"""<!doctype html>
         const task = taskForScriptElement(item);
         item.classList.remove('running', 'retrying', 'completed', 'failed', 'cancelled');
         const status = task?.status || '';
+        const badge = item.querySelector('.scriptStatus');
+        if (item.dataset.adaptationState === 'stale' && !['waiting', 'running', 'retrying'].includes(status)) {
+          if (badge) {
+            badge.className = 'scriptStatus todo';
+            badge.textContent = `${targetModelLabel()} 待重新适配`;
+            badge.title = '源脚本或适配配置已更新，待重新适配';
+          }
+          return;
+        }
         if (['running', 'retrying', 'completed', 'failed', 'cancelled'].includes(status)) {
           item.classList.add(status);
         }
-        const badge = item.querySelector('.scriptStatus');
         if (badge && task) {
           badge.className = `scriptStatus ${status || 'waiting'}`;
           badge.textContent = taskLabel(status);
@@ -4404,6 +4835,7 @@ HTML = r"""<!doctype html>
     async function refreshJob() {
       const data = await api('/api/job');
       renderJob(data);
+      if (data.running && !pollTimer) pollTimer = setInterval(refreshJob, 1200);
       if (!data.running && pollTimer) {
         clearInterval(pollTimer);
         pollTimer = null;
@@ -4477,6 +4909,11 @@ HTML = r"""<!doctype html>
     setupConfigOpenButtons();
     setupFileModal();
     setupTargetModelControls();
+    $('contentLine').value = contentLine;
+    $('materialType').value = materialType;
+    $('materialType').hidden = contentLine !== 'hybrid';
+    $('contentLine').addEventListener('change', () => changeContentLine().catch(err => renderChecks([{level:'error', message:'线路切换失败', detail:err.message}])));
+    $('materialType').addEventListener('change', () => changeContentLine().catch(err => renderChecks([{level:'error', message:'类型切换失败', detail:err.message}])));
     loadState().catch(err => {
       renderChecks([{level:'error', message:'页面初始化失败', detail:err.message}]);
     });
@@ -4492,17 +4929,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API.
         parsed = urllib.parse.urlparse(self.path)
         try:
+            content_line, material_type = route_from_query(parsed)
             if parsed.path == "/":
                 text_response(self, 200, HTML, "text/html; charset=utf-8")
             elif parsed.path == "/health":
                 json_response(self, 200, {"status": "ok"})
             elif parsed.path == "/api/state":
-                json_response(self, 200, settings_for_client())
+                json_response(self, 200, settings_for_client(content_line, material_type))
             elif parsed.path == "/api/job":
-                json_response(self, 200, JOB.snapshot())
+                json_response(self, 200, JOBS[content_line].snapshot())
             elif parsed.path == "/api/outputs":
                 query = urllib.parse.parse_qs(parsed.query)
-                json_response(self, 200, cached_adaptation_outputs(target_model_from_query(parsed), refresh=query.get("refresh", [""])[0] == "1"))
+                json_response(self, 200, cached_adaptation_outputs(target_model_from_query(parsed), refresh=query.get("refresh", [""])[0] == "1", content_line=content_line, material_type=material_type))
             elif parsed.path == "/api/scripts":
                 query = urllib.parse.parse_qs(parsed.query)
                 json_response(
@@ -4512,12 +4950,14 @@ class Handler(BaseHTTPRequestHandler):
                         target_model_from_query(parsed),
                         refresh=query.get("refresh", [""])[0] == "1",
                         full=query.get("full", [""])[0] == "1",
+                        content_line=content_line,
+                        material_type=material_type,
                     ),
                 )
             elif parsed.path == "/api/file":
                 query = urllib.parse.parse_qs(parsed.query)
                 raw_path = query.get("path", [""])[0]
-                path = safe_root_path(raw_path)
+                path = route_local_path(raw_path, content_line, material_type)
                 if not path.exists() or not path.is_file():
                     raise ValueError("文件不存在")
                 text = path.read_text(encoding="utf-8", errors="ignore")
@@ -4531,19 +4971,21 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         try:
             payload = read_request_json(self)
+            content_line, _material_type = route_selection(payload)
             if parsed.path == "/api/settings":
                 json_response(self, 200, update_settings(payload))
             elif parsed.path == "/api/inspect":
                 json_response(self, 200, inspect_payload(payload))
             elif parsed.path == "/api/run":
                 update_settings(payload)
-                json_response(self, 200, JOB.start(payload))
+                json_response(self, 200, JOBS[content_line].start(payload))
             elif parsed.path == "/api/cancel":
-                json_response(self, 200, JOB.cancel())
+                json_response(self, 200, JOBS[content_line].cancel())
             elif parsed.path == "/api/open":
-                json_response(self, 200, open_local_path(str(payload.get("path") or "")))
+                path = route_local_path(str(payload.get("path") or ""), content_line, _material_type)
+                json_response(self, 200, open_local_path(str(path)))
             elif parsed.path == "/api/file":
-                path = safe_root_path(str(payload.get("path") or ""))
+                path = route_local_path(str(payload.get("path") or ""), content_line, _material_type)
                 if not path.exists() or not path.is_file():
                     raise ValueError("文件不存在")
                 text = str(payload.get("text") or "")

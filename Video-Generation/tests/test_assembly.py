@@ -296,7 +296,7 @@ class CoreTests(unittest.TestCase):
 
         self.assertIn("Style: Default,Roboto Black,76,", ass)
         self.assertIn("1,4,1,5,40,40,0,1", ass)
-        self.assertIn(r"{\an5\pos(540,1113)}", ass)
+        self.assertIn(r"{\an5\pos(540,1344)}", ass)
 
     def test_confirmation_persists_caption_mode_in_latest_scan(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

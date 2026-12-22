@@ -14,6 +14,132 @@ web = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(web)
 
 
+def seedance_markdown(*durations: int) -> str:
+    blocks = []
+    for index, duration in enumerate(durations, start=1):
+        end = f"00:{duration:02d}.000"
+        blocks.append(
+            f"""---
+
+# Segment {index}：00:00.000–{end}
+
+## A. 人物造型参考板提示词
+
+角色ID：无
+
+生成方式：无人物场景
+
+参考来源：无
+
+本段无需要保持一致的人物或特殊主体，不分配 character。
+
+## B. 故事板图片提示词
+
+生成一张竖版 9:16 的逐镜头分镜故事板执行单。
+
+### 01｜产品展示
+
+**画面内容：**
+[产品]位于生活化场景中。
+
+**动作/景别：**
+中景固定镜头，[产品]保持稳定。
+
+**构图：**
+[产品]居中，背景简洁。
+
+**拍摄方式：**
+真实手机固定机位拍摄。
+
+**声音：**
+自然室内环境声。
+
+**台词：**
+无口播。
+
+**时间：**
+00:00.000–{end}｜{duration:.1f}秒
+"""
+        )
+    return "#\n## 每段生成提示词\n\n" + "\n\n".join(blocks)
+
+
+def test_seedance_profile_uses_fixed_fifteen_seconds() -> None:
+    assert web.normalize_target_model("seedance") == "seedance"
+    assert web.segment_seconds_for_target("seedance", 9) == 15
+    assert web.ADAPTATION_TARGET_PROFILES["seedance"]["label"] == "Seedance"
+
+
+def test_seedance_validation_accepts_29_seconds_as_15_plus_14() -> None:
+    source = """### 镜头 1 (00:00.000 - 00:29.000)
+* **[主体]**：[产品]
+"""
+
+    result = web.seedance_output_validation_text(seedance_markdown(15, 14), source)
+
+    assert result == {"valid": True, "state": "done", "message": "已适配"}
+
+
+def test_seedance_validation_rejects_noncanonical_29_second_split() -> None:
+    source = """### 镜头 1 (00:00.000 - 00:29.000)
+* **[主体]**：[产品]
+"""
+
+    result = web.seedance_output_validation_text(seedance_markdown(14, 15), source)
+
+    assert result["valid"] is False
+    assert "Segment 1 应为 15.0s" in result["message"]
+    assert "Segment 2 应为 14.0s" in result["message"]
+
+
+def test_seedance_prompt_injects_exact_29_second_split() -> None:
+    source = """### 镜头 1 (00:00.000 - 00:29.000)
+* **[主体]**：[产品]
+"""
+    config = {
+        "script_adaptation_prompt": "Seedance 模板",
+        "script_adaptation_target_language": "英语",
+    }
+
+    prompt = web.workflow.build_adaptation_prompt(config, source, "seedance", 15, "")
+
+    assert "必须输出 2 个 Segment" in prompt
+    assert "Segment 1：00:00.000–00:15.000" in prompt
+    assert "Segment 2：00:00.000–00:14.000" in prompt
+
+
+def test_minimax_profile_and_validation_match_seedance_rules() -> None:
+    source = """### 镜头 1 (00:00.000 - 00:29.000)
+* **[主体]**：[产品]
+"""
+
+    assert web.normalize_target_model("minimax") == "minimax"
+    assert web.segment_seconds_for_target("minimax", 9) == 15
+    assert web.ADAPTATION_TARGET_PROFILES["minimax"]["label"] == "Minimax"
+    assert web.seedance_output_validation_text(seedance_markdown(15, 14), source, "Minimax") == {
+        "valid": True,
+        "state": "done",
+        "message": "已适配",
+    }
+
+
+def test_minimax_prompt_injects_exact_29_second_split() -> None:
+    source = """### 镜头 1 (00:00.000 - 00:29.000)
+* **[主体]**：[产品]
+"""
+    config = {
+        "script_adaptation_prompt": "Minimax 模板",
+        "script_adaptation_target_language": "英语",
+    }
+
+    prompt = web.workflow.build_adaptation_prompt(config, source, "minimax", 15, "")
+
+    assert "Minimax 分段硬性要求" in prompt
+    assert "必须输出 2 个 Segment" in prompt
+    assert "Segment 1：00:00.000–00:15.000" in prompt
+    assert "Segment 2：00:00.000–00:14.000" in prompt
+
+
 def test_omni_validation_accepts_level_one_simple_structure_heading() -> None:
     markdown = """# 每段生成提示词
 
@@ -222,7 +348,7 @@ def test_cached_catalog_does_not_scan_until_refresh(monkeypatch, tmp_path: Path)
     monkeypatch.setattr(web, "script_library_root", lambda _config: tmp_path / "scripts")
     monkeypatch.setattr(web, "load_local_agent_config", lambda: {})
     calls = []
-    monkeypatch.setattr(web, "list_product_scripts", lambda _target: calls.append("scan") or {"products": []})
+    monkeypatch.setattr(web, "list_product_scripts", lambda *_route: calls.append("scan") or {"products": []})
 
     cached = web.cached_product_scripts("omni")
     refreshed = web.cached_product_scripts("omni", refresh=True)
@@ -230,6 +356,14 @@ def test_cached_catalog_does_not_scan_until_refresh(monkeypatch, tmp_path: Path)
     assert cached["scan_index"]["ready"] is False
     assert refreshed["scan_index"]["ready"] is True
     assert calls == ["scan"]
+
+
+def test_switching_target_model_triggers_incremental_scan() -> None:
+    handler_start = web.HTML.index("function setupTargetModelControls()")
+    handler_end = web.HTML.index("function renderChecks", handler_start)
+    handler = web.HTML[handler_start:handler_end]
+
+    assert "refreshScripts(true).catch" in handler
 
 
 def test_retired_model_is_not_counted_as_unadapted(tmp_path: Path) -> None:

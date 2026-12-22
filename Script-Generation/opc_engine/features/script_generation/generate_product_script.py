@@ -418,12 +418,24 @@ def migrate_legacy_local_configs():
     return migrated
 
 
-def load_script_generation_config():
+def content_line(config=None):
+    line = str((config or {}).get("content_line") or "pure_ai")
+    if line not in {"pure_ai", "hybrid"}:
+        raise ValueError("内容线路必须是 pure_ai 或 hybrid")
+    return line
+
+
+def load_script_generation_config(line="pure_ai"):
     migrate_legacy_local_configs()
     ensure_runtime_model_defaults()
     config = read_json_config(SHARED_MODEL_SETTINGS_PATH)
     config.update(read_json_config(LOCAL_MODEL_SETTINGS_PATH))
-    config.update(read_json_config(SCRIPT_INPUTS_PATH))
+    inputs_path = SCRIPT_INPUTS_PATH
+    if line == "hybrid" and not os.environ.get("SCRIPT_GENERATION_INPUTS_PATH"):
+        inputs_path = LOCAL_INPUTS_PATH.with_name("inputs.hybrid.json")
+    config.update(read_json_config(inputs_path))
+    config.setdefault("content_line", line)
+    content_line(config)
     profile = load_profile("text")
     config["modelmesh_base_url"] = profile["base_url"]
     config["script_generation_model"] = profile["model"]
@@ -432,6 +444,8 @@ def load_script_generation_config():
 
 
 def get_prompt_template(config):
+    if "script_generation_prompt_snapshot" in config:
+        return config["script_generation_prompt_snapshot"]
     prompt_path = resolve_feature_config_path(config.get("script_generation_prompt_path"), DEFAULT_PROMPT_PATH)
     if not prompt_path.exists():
         raise SystemExit(f"复刻提示词文件不存在: {prompt_path}")
@@ -447,6 +461,8 @@ def mutation_prompt_path_for_mode(config):
 
 
 def get_mutation_prompt_template(config):
+    if "script_generation_mutation_prompt_snapshot" in config:
+        return config["script_generation_mutation_prompt_snapshot"]
     configured_path = str(config.get("script_generation_mutation_prompt_path") or "").strip()
     builtin_paths = {
         "",
@@ -910,6 +926,16 @@ def script_generation_backend(config, args=None):
     return (configured or "api").lower().replace("-", "_")
 
 
+def content_line_rule(config):
+    if content_line(config) != "hybrid":
+        return ""
+    material_type = str(config.get("material_type") or "")
+    if material_type not in {"混剪-钩子", "混剪-CTA"}:
+        raise ValueError("混剪线路必须选择混剪-钩子或混剪-CTA")
+    scope = "开头钩子" if material_type == "混剪-钩子" else "结尾 CTA"
+    return f"当前内容线路：AI＋实拍混剪，类型：{material_type}。只产出{scope}片段，保持参考片段的镜头和时间轴，不补写其他段落。"
+
+
 def build_generation_prompt(config):
     reference_path = get_reference_path(config)
     reference_label = get_reference_label(config)
@@ -967,6 +993,8 @@ def build_generation_prompt(config):
 
 目标语言：
 {language_instruction}
+
+{content_line_rule(config)}
 """
     prompt_template_block = (
         f"""
@@ -1038,6 +1066,8 @@ def build_mutation_prompt(config, generated_script, variant_count, batch_start=1
 
 参考来源类型：
 {reference_label}
+
+{content_line_rule(config)}
 
 参考来源文件名：
 {reference_path.name}
@@ -2671,34 +2701,6 @@ def run_script_pipeline(config, args):
         }
         return mutation_text, raw_bundle, f"mutation:{mutation_endpoint}", mutation_field
 
-    if not args.dry_run and not parse_bool(config.get("script_force_regenerate")):
-        reference_path = get_reference_path(config)
-        clone_path = clone_output_path_for_reference(
-            config,
-            reference_path,
-            getattr(args, "output_dir", ""),
-        )
-        if clone_path.is_file():
-            existing_text = clone_path.read_text(encoding="utf-8").strip()
-            if existing_text:
-                try:
-                    existing_text, timeline_warnings = enforce_output_timeline(
-                        config,
-                        read_text_file(reference_path),
-                        existing_text,
-                    )
-                except ValueError as exc:
-                    log(f"已有复刻稿结构无效，自动重新生成: {exc}")
-                else:
-                    raw_path = clone_path.with_suffix(".raw.json")
-                    existing_raw = read_json_config(raw_path) if raw_path.is_file() else {}
-                    existing_raw["reused_existing_clone"] = True
-                    existing_raw["reused_clone_path"] = str(clone_path)
-                    if timeline_warnings:
-                        existing_raw["duration_validation_warnings"] = timeline_warnings
-                    log(f"复刻稿已存在且结构校验通过，复用且不调用 API: {clone_path}")
-                    return existing_text, existing_raw, "reused", "markdown"
-
     generated_text, generated_raw, endpoint_style, field_style = generate_validated_clone(config, args)
     if args.dry_run:
         return generated_text, generated_raw, endpoint_style, field_style
@@ -2878,35 +2880,12 @@ def require_clone_source_for_mutation(config, args):
     return clone_path, text
 
 
-def ensure_clone_source_for_mutation(config, args):
-    if str(getattr(args, "mutation_source", "") or "").strip():
-        return require_clone_source_for_mutation(config, args)
-
-    reference_path = get_reference_path(config)
-    expected_clone_path = clone_output_path_for_reference(config, reference_path, getattr(args, "output_dir", ""))
-    if expected_clone_path.exists():
-        return require_clone_source_for_mutation(config, args)
-
-    log(f"未找到对应国家的复刻稿，先自动复刻: {expected_clone_path}")
-    generated_text, generated_raw, clone_endpoint, clone_field = generate_validated_clone(config, args)
-    output_paths, _raw_paths = write_script_outputs(config, getattr(args, "output_dir", ""), generated_text, generated_raw)
-    if not output_paths:
-        raise RuntimeError("自动复刻未生成可用脚本，不能继续裂变。")
-    clone_path = output_paths[0]
-    clone_text = clone_path.read_text(encoding="utf-8").strip()
-    if not clone_text:
-        raise RuntimeError(f"自动复刻稿为空，不能作为裂变母稿: {clone_path}")
-    log(f"自动复刻完成: endpoint={clone_endpoint}, field={clone_field}")
-    log(f"自动复刻稿: {clone_path}")
-    return clone_path, clone_text
-
-
 def mutation_source_choice(config):
     return "复刻稿"
 
 
 def mutation_input_source(config, args):
-    clone_path, clone_text = ensure_clone_source_for_mutation(config, args)
+    clone_path, clone_text = require_clone_source_for_mutation(config, args)
     return "复刻稿", clone_path, clone_text.strip(), ""
 
 

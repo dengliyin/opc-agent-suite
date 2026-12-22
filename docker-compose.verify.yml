@@ -23,33 +23,13 @@ services:
     ports: !override
       - "127.0.0.1:19996:9996"
 
-  product-script-rewrite:
-    ports: !override
-      - "127.0.0.1:19997:9997"
-
-  hybrid-script-adaptation:
-    ports: !override
-      - "127.0.0.1:19999:9999"
-
   hybrid-video-mixer:
     ports: !override
       - "127.0.0.1:20000:10000"
 
-  hybrid-script-analysis:
-    ports: !override
-      - "127.0.0.1:20002:10002"
-
-  hybrid-script-generation:
-    ports: !override
-      - "127.0.0.1:20003:10003"
-
   hybrid-audio-generation:
     ports: !override
       - "127.0.0.1:20004:10004"
-
-  auto-publish-pipeline:
-    ports: !override
-      - "127.0.0.1:20005:10005"
 
   unified-script-agent:
     ports: !override

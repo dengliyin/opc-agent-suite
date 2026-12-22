@@ -39,13 +39,8 @@ def build_services() -> dict[str, dict]:
         "adapt": ("OPC_SCRIPT_ADAPTATION_AGENT_URL", "http://127.0.0.1:9994/"),
         "assemble": ("OPC_VIDEO_OUTPUT_AGENT_URL", "http://127.0.0.1:9995/"),
         "finished": ("OPC_FINISHED_VIDEO_MANAGER_URL", "http://127.0.0.1:9996/"),
-        "rewrite": ("OPC_PRODUCT_SCRIPT_REWRITE_URL", "http://127.0.0.1:9997/"),
-        "hybrid_adapt": ("OPC_HYBRID_SCRIPT_ADAPTATION_AGENT_URL", "http://127.0.0.1:9999/"),
         "hybrid_mix": ("OPC_HYBRID_VIDEO_MIXER_AGENT_URL", "http://127.0.0.1:10000/"),
-        "hybrid_analyze": ("OPC_HYBRID_SCRIPT_ANALYSIS_AGENT_URL", "http://127.0.0.1:10002/"),
-        "hybrid_script": ("OPC_HYBRID_SCRIPT_GENERATION_AGENT_URL", "http://127.0.0.1:10003/"),
         "hybrid_voice": ("OPC_HYBRID_AUDIO_GENERATION_AGENT_URL", "http://127.0.0.1:10004/"),
-        "auto_publish": ("OPC_AUTO_PUBLISH_PIPELINE_URL", "http://127.0.0.1:10005/"),
         "unified_script": ("OPC_UNIFIED_SCRIPT_AGENT_URL", "http://127.0.0.1:10006/"),
     }
     urls = {
@@ -64,12 +59,12 @@ def build_services() -> dict[str, dict]:
         },
         "script": {
             "label": "脚本产出",
-            "description": "根据产品资料和爆款参考生成带货脚本",
+            "description": "按纯 AI 或混剪线路复刻、裂变脚本；混剪可选钩子与 CTA",
             "url": urls["script"],
         },
         "adapt": {
             "label": "脚本适配",
-            "description": "生成视频模型需要的分镜、图片提示词和任务表",
+            "description": "按纯 AI 或混剪线路生成各视频模型需要的分镜和适配稿",
             "url": urls["adapt"],
         },
         "assemble": {
@@ -82,40 +77,15 @@ def build_services() -> dict[str, dict]:
             "description": "查看成品、维护发布记录并处理 TikTok 发布",
             "url": urls["finished"],
         },
-        "rewrite": {
-            "label": "产品脚本改写",
-            "description": "把爆款脚本改写成目标产品版本",
-            "url": urls["rewrite"],
-        },
-        "hybrid_adapt": {
-            "label": "钩子与 CTA 脚本适配",
-            "description": "把复刻裂变后的钩子与 CTA 脚本适配成视频模型片段指令",
-            "url": urls["hybrid_adapt"],
-        },
         "hybrid_mix": {
             "label": "AI＋实拍混剪",
             "description": "按产品音频编排 AI 首尾片段与展示、使用实拍素材",
             "url": urls["hybrid_mix"],
         },
-        "hybrid_analyze": {
-            "label": "混剪参考视频解析",
-            "description": "按类型和产品把参考视频解析成 Markdown",
-            "url": urls["hybrid_analyze"],
-        },
-        "hybrid_script": {
-            "label": "钩子与 CTA 脚本复刻裂变",
-            "description": "把解析脚本复刻为产品脚本并批量生成可独立使用的变体",
-            "url": urls["hybrid_script"],
-        },
         "hybrid_voice": {
             "label": "配音",
             "description": "把本地产品音频文案生成为混剪可直接读取的 1.2 倍语速 M4A",
             "url": urls["hybrid_voice"],
-        },
-        "auto_publish": {
-            "label": "自动发布流水线",
-            "description": "从已复刻脚本独立完成裂变、适配、片段、合成和串行发布",
-            "url": urls["auto_publish"],
         },
         "unified_script": {
             "label": "脚本创作与适配",
@@ -136,21 +106,27 @@ SERVICES = build_services()
 
 GLOBAL_PATH_FIELDS = (
     ("OPC_VAULT_ROOT", "资料库根目录", "所有 Agent 共用的内容资料库根目录", "/path/to/Obsidian Vault"),
+    ("SEEDANCE_SCRIPT_ROOT", "Seedance 适配脚本", "9995 Seedance 片段产出读取", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/seedance"),
+    ("SEEDANCE_SEGMENT_REFERENCE_ROOT", "Seedance 原片人物参考", "按产品和原视频 ID 读取唯一的人物参考图.png", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/02参考脚本分镜图"),
+    ("SEEDANCE_VIDEO_OUTPUT_ROOT", "Seedance 视频输出", "9995 Seedance 片段产出保存生成视频", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/05AI片段/seedance"),
+    ("MINIMAX_SCRIPT_ROOT", "MiniMax 适配脚本", "9995 MiniMax 片段产出读取", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/minimax"),
+    ("MINIMAX_SEGMENT_REFERENCE_ROOT", "MiniMax 原片人物参考", "按产品和原视频 ID 读取唯一的人物参考图.png", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/02参考脚本分镜图"),
+    ("MINIMAX_VIDEO_OUTPUT_ROOT", "MiniMax 视频输出", "9995 MiniMax 片段产出保存生成视频", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/05AI片段/minimax"),
     ("VIDEO_TEARDOWN_INPUT_ROOT", "来源素材", "9992 下载并扫描的纯 AI 视频目录", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/01来源素材"),
     ("VIDEO_TEARDOWN_OUTPUT_ROOT", "参考脚本", "9992 写入，10006 的线路 1、线路 2 读取", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/02参考脚本"),
     ("PRODUCT_SCRIPT_ROOT", "产品脚本", "9993 保存、9994 读取的正式产品脚本目录", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/03产品脚本"),
     ("HYBRID_VIDEO_TEARDOWN_INPUT_ROOT", "混剪参考视频", "9992 下载并扫描钩子或 CTA 参考视频的目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/01参考视频"),
     ("HYBRID_VIDEO_TEARDOWN_OUTPUT_ROOT", "混剪解析脚本", "9992 保存分类解析 Markdown 的目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/02解析脚本"),
-    ("HYBRID_SCRIPT_GENERATION_INPUT_ROOT", "混剪解析脚本", "10003 与 10006 线路 3 扫描解析结果的目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/02解析脚本"),
-    ("HYBRID_SCRIPT_GENERATION_OUTPUT_ROOT", "复刻裂变脚本", "10003 保存复刻稿与裂变稿的目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/03复刻裂变脚本"),
-    ("HYBRID_OMNI_SCRIPT_ROOT", "混剪 Omni 脚本输入", "10006 线路 3 写入、9995 读取的混剪 Omni 适配脚本目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/04适配脚本/omni"),
+    ("HYBRID_SCRIPT_GENERATION_INPUT_ROOT", "混剪解析脚本", "9993 混剪线路与 10006 线路 3 扫描解析结果的目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/02解析脚本"),
+    ("HYBRID_SCRIPT_GENERATION_OUTPUT_ROOT", "复刻裂变脚本", "9993 混剪线路保存、9994 混剪线路读取的目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/03复刻裂变脚本"),
+    ("HYBRID_OMNI_SCRIPT_ROOT", "混剪 Omni 脚本输入", "9994 混剪线路或 10006 线路 3 写入、9995 读取的目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/04适配脚本/omni"),
     ("HYBRID_AI_CLIP_ROOT", "混剪 AI 片段", "10000 读取的模型/类型/产品 AI 钩子与 CTA 片段目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/05AI片段"),
     ("HYBRID_OMNI_VIDEO_OUTPUT_ROOT", "混剪 Omni 视频输出", "9995 保存混剪钩子与 CTA Omni 片段的目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/05AI片段/omni"),
     ("HYBRID_AUDIO_COPY_ROOT", "混剪音频文案", "10004 扫描可生成配音的 Markdown 文案目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/06音频文案"),
     ("HYBRID_PRODUCT_AUDIO_ROOT", "产品介绍音频", "10000 读取的产品介绍音频目录，按产品名分组", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/06音频文件"),
     ("HYBRID_REAL_FOOTAGE_ROOT", "产品实拍素材", "10000 读取的产品/展示|使用实拍素材目录", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/07实拍素材"),
     ("HYBRID_MIX_WORK_ROOT", "混剪工作区", "10000 保存编排方案、渲染中间文件和素材使用历史", "${OPC_VAULT_ROOT}/wiki/视频/AI实拍混剪/08混剪工作区"),
-    ("SCRIPT_ROOT", "Omni 脚本输入", "10006 线路 1、线路 2 写入，9995 读取", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/omni"),
+    ("SCRIPT_ROOT", "Omni 脚本输入", "9994 纯 AI 线路或 10006 线路 1、线路 2 写入，9995 读取", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/omni"),
     ("GROK_SCRIPT_ROOT", "Grok 脚本输入", "9995 读取的 Grok 适配脚本目录", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/04适配脚本/grok"),
     ("REFERENCE_ROOT", "产品参考图", "9995 读取的产品底图目录", "${OPC_VAULT_ROOT}/wiki/产品/产品底图"),
     ("VIDEO_OUTPUT_ROOT", "Omni 视频输出", "9995 保存 Omni 视频片段的目录", "${OPC_VAULT_ROOT}/wiki/视频/纯AI视频/05AI片段/omni"),
@@ -187,21 +163,33 @@ GLOBAL_PATH_GROUPS = (
         "keys": ("SCRIPT_MISTAKE_BOOK_ROOT",),
     },
     {
+        "id": "9995_seedance",
+        "label": "9995 · Seedance 片段产出",
+        "description": "适配脚本、原片人物真实感参考与生成片段均由9995统一管理",
+        "keys": ("SEEDANCE_SCRIPT_ROOT", "SEEDANCE_SEGMENT_REFERENCE_ROOT", "SEEDANCE_VIDEO_OUTPUT_ROOT"),
+    },
+    {
+        "id": "9995_minimax",
+        "label": "9995 · MiniMax 片段产出",
+        "description": "适配脚本、可选原片人物真实感参考与生成片段均由9995统一管理",
+        "keys": ("MINIMAX_SCRIPT_ROOT", "MINIMAX_SEGMENT_REFERENCE_ROOT", "MINIMAX_VIDEO_OUTPUT_ROOT"),
+    },
+    {
         "id": "9992_hybrid",
         "label": "9992 · 混剪参考视频下载与解析",
         "description": "保持混剪-钩子|混剪-CTA/<产品名>目录层级，并供 10006 线路 3 读取",
         "keys": ("HYBRID_VIDEO_TEARDOWN_INPUT_ROOT", "HYBRID_VIDEO_TEARDOWN_OUTPUT_ROOT"),
     },
     {
-        "id": "10003",
-        "label": "10003 · 钩子与 CTA 脚本复刻裂变",
+        "id": "9993_hybrid",
+        "label": "9993 · 混剪脚本产出",
         "description": "按混剪-钩子|混剪-CTA/<产品名>/<来源脚本>保持目录层级",
         "keys": ("HYBRID_SCRIPT_GENERATION_INPUT_ROOT", "HYBRID_SCRIPT_GENERATION_OUTPUT_ROOT"),
     },
     {
         "id": "9995",
-        "label": "10006 → 9995 · 适配稿与片段产出",
-        "description": "10006 直接写入 Omni 适配稿，9995 读取后完成纯 AI 与混剪片段生产",
+        "label": "9994 / 10006 → 9995 · 适配稿与片段产出",
+        "description": "9994 或 10006 写入适配稿，9995 读取后完成纯 AI 与混剪片段生产",
         "keys": (
             "SCRIPT_ROOT",
             "GROK_SCRIPT_ROOT",
@@ -235,10 +223,7 @@ GLOBAL_PATH_GROUPS = (
 )
 
 OTHER_AGENT_PATH_NOTES = (
-    {"port": "9994", "label": "脚本适配", "note": "读取 9993 产品脚本，写入 04适配脚本/{veo,omni,grok}"},
-    {"port": "9997", "label": "产品脚本改写", "note": "输入输出复用 9992 的“参考脚本”路径"},
-    {"port": "9999", "label": "混剪脚本适配", "note": "输入输出路径由独立 Agent 配置管理"},
-    {"port": "10005", "label": "自动发布流水线", "note": "继承9993–9995的业务路径，但使用独立任务数据库和执行进程"},
+    {"port": "9994", "label": "脚本适配", "note": "纯 AI 与混剪共用最新适配引擎，各自写入 04适配脚本/{veo,omni,seedance,minimax,grok}"},
     {"port": "10006", "label": "脚本创作与适配", "note": "线路 1/2 复用参考脚本与纯 AI Omni 路径；线路 3 复用混剪解析脚本与混剪 Omni 路径"},
 )
 
@@ -246,14 +231,14 @@ GLOBAL_AI_GROUPS = (
     {
         "id": "video_analysis",
         "label": "视频解析模型",
-        "description": "9992、10002 共同继承，用于读取视频并生成解析脚本",
-        "restart_label": "重启 9992、10002",
+        "description": "9992 继承，用于读取视频并生成解析脚本",
+        "restart_label": "重启 9992",
     },
     {
         "id": "text",
         "label": "文本生成模型",
-        "description": "10006 与旧脚本 Agent 共同继承；10006 当前只开放 Omni",
-        "restart_label": "重启 10006 与旧脚本 Agent",
+        "description": "9993、9994 与 10006 共同继承；纯 AI 与混剪使用相同文本模型",
+        "restart_label": "重启 9993、9994、10006",
     },
     {
         "id": "otu",
@@ -265,6 +250,30 @@ GLOBAL_AI_GROUPS = (
         "id": "grok",
         "label": "Grok 图像与视频",
         "description": "9995 的 Grok 人物图、故事版和视频片段生成",
+        "restart_label": "重启 9995",
+    },
+    {
+        "id": "seedance_image",
+        "label": "Seedance 图片生成",
+        "description": "9995 Seedance 人物图与故事版图专用配置",
+        "restart_label": "重启 9995",
+    },
+    {
+        "id": "seedance_video",
+        "label": "Seedance 视频生成",
+        "description": "9995 Seedance 视频片段专用配置",
+        "restart_label": "重启 9995",
+    },
+    {
+        "id": "minimax_image",
+        "label": "MiniMax 图片生成",
+        "description": "9995 MiniMax 人物图与故事版图专用配置",
+        "restart_label": "重启 9995",
+    },
+    {
+        "id": "minimax_video",
+        "label": "MiniMax 视频生成",
+        "description": "9995 MiniMax 异步视频片段专用配置",
         "restart_label": "重启 9995",
     },
 )
@@ -284,11 +293,25 @@ GLOBAL_AI_FIELDS = (
     ("GROK_IMAGE_MODEL", "图像模型", "grok", "text", "G-2.0"),
     ("GROK_VIDEO_MODEL", "视频模型", "grok", "text", "X v1.5"),
     ("GROK_API_KEY", "API Key", "grok", "password", ""),
+    ("SEEDANCE_IMAGE_BASE_URL", "图片 API 地址", "seedance_image", "url", "https://zexapi.com"),
+    ("SEEDANCE_IMAGE_MODEL", "图片模型", "seedance_image", "text", "gpt-image-2-4K"),
+    ("SEEDANCE_IMAGE_API_KEY", "图片 API Key", "seedance_image", "password", ""),
+    ("SEEDANCE_VIDEO_BASE_URL", "视频 API 地址", "seedance_video", "url", "https://notoken.pro"),
+    ("SEEDANCE_VIDEO_MODEL", "视频模型", "seedance_video", "text", "seedance-2.0-mini"),
+    ("SEEDANCE_VIDEO_API_KEY", "视频 API Key", "seedance_video", "password", ""),
+    ("MINIMAX_IMAGE_BASE_URL", "图片 API 地址", "minimax_image", "url", "https://zexapi.com"),
+    ("MINIMAX_IMAGE_MODEL", "图片模型", "minimax_image", "text", "gpt-image-2.5"),
+    ("MINIMAX_IMAGE_API_KEY", "图片 API Key", "minimax_image", "password", ""),
+    ("MINIMAX_VIDEO_BASE_URL", "视频 API 地址", "minimax_video", "url", "https://zexapi.com"),
+    ("MINIMAX_VIDEO_MODEL", "视频模型", "minimax_video", "text", "minimax-h3"),
+    ("MINIMAX_VIDEO_API_KEY", "视频 API Key", "minimax_video", "password", ""),
 )
 
 GLOBAL_AI_SECRET_FALLBACKS = {
     "OPC_VIDEO_ANALYSIS_API_KEY": ("VIDEO_TEARDOWN_AGENT_API_KEY", "MODELMESH_API_KEY"),
     "OPC_TEXT_API_KEY": ("DEEPSEEK_API_KEY", "MODELMESH_API_KEY"),
+    "SEEDANCE_IMAGE_API_KEY": ("OTU_API_KEY",),
+    "SEEDANCE_VIDEO_API_KEY": ("NOTOKEN_API_KEY",),
 }
 
 
@@ -412,6 +435,28 @@ def migrate_global_ai_secrets(env_file: Path = ENV_FILE) -> int:
             if value:
                 updates[key] = value
                 break
+    if updates:
+        save_global_ai_settings(updates, env_file)
+    return len(updates)
+
+
+def migrate_seedance_split_settings(env_file: Path = ENV_FILE) -> int:
+    env_values = read_env_values(env_file)
+    migration_pairs = (
+        ("SEEDANCE_IMAGE_BASE_URL", "OTU_BASE_URL", "https://zexapi.com"),
+        ("SEEDANCE_IMAGE_MODEL", "IMAGE_MODEL", "gpt-image-2-4K"),
+        ("SEEDANCE_IMAGE_API_KEY", "OTU_API_KEY", ""),
+        ("SEEDANCE_VIDEO_BASE_URL", "SEEDANCE_BASE_URL", "https://notoken.pro"),
+        ("SEEDANCE_VIDEO_MODEL", "SEEDANCE_MODEL", "seedance-2.0-mini"),
+        ("SEEDANCE_VIDEO_API_KEY", "NOTOKEN_API_KEY", ""),
+    )
+    updates: dict[str, str] = {}
+    for target, source, default in migration_pairs:
+        if str(env_values.get(target) or "").strip():
+            continue
+        value = str(env_values.get(source) or default).strip()
+        if value:
+            updates[target] = value
     if updates:
         save_global_ai_settings(updates, env_file)
     return len(updates)
@@ -592,6 +637,21 @@ def updater_request(path: str, method: str = "GET", payload: dict | None = None)
         return 503, {"state": "unavailable", "message": f"无法连接独立更新服务：{exc}"}
 
 
+def comments_request(path: str, payload: dict | None = None) -> tuple[int, dict]:
+    request = urllib.request.Request(
+        urljoin(SERVICES["finished"]["health_url"], path),
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=480 if payload is not None else 20) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.load(exc)
+    except (OSError, ValueError):
+        return 503, {"error": "无法连接评论采集服务，请检查成品管理服务"}
+
+
 INDEX_HTML = """<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -607,14 +667,14 @@ main{max-width:1180px;margin:auto;padding:64px 24px 80px}header{display:flex;jus
 @media(max-width:700px){main{padding-top:38px}header{align-items:start;flex-direction:column}.summary{white-space:normal}.agents{grid-template-columns:1fr}}
 </style>
 </head>
-<body><main><header><div><h1>OPC 大 Agent 控制台</h1><p>统一进入当前生产 Agent。具体生产线路和任务类型在各 Agent 内选择，9993、9994、10003 与 9999 保留为稳定回退流程。</p></div><div class="headerTools"><a class="button" href="/settings/ai">全局 API / 模型</a><a class="button" href="/settings/paths">全局路径设置</a><div class="summary" id="summary">正在检测服务…</div></div></header><section class="console"><div class="consoleHead"><div class="consoleTitle">生产 Agent</div><div class="consoleDescription">9993、9994、10003、9999 与 10006 可并行使用；点击打开后继续选择线路、产品和任务。</div></div><div class="agents" id="agents"></div></section><p class="note">控制台端口 8888 · 9993 / 9994 / 10003 / 9999 均保留为回退入口</p></main>
+<body><main><header><div><h1>OPC 大 Agent 控制台</h1><p>统一进入当前生产 Agent。脚本产出与脚本适配均可选择纯 AI 或 AI＋实拍混剪线路。</p></div><div class="headerTools"><a class="button" href="/settings/ai">全局 API / 模型</a><a class="button" href="/settings/paths">全局路径设置</a><div class="summary" id="summary">正在检测服务…</div></div></header><section class="console"><div class="consoleHead"><div class="consoleTitle">生产 Agent</div><div class="consoleDescription">点击打开后继续选择线路、产品和任务；混剪线路内可选择钩子或 CTA。</div></div><div class="agents" id="agents"></div></section><p class="note">控制台端口 8888 · 脚本产出 9993 · 脚本适配 9994</p></main>
 <script>
 const agentsHost=document.querySelector('#agents'),summary=document.querySelector('#summary');
-const dashboardAgentIds=['analyze','script','adapt','unified_script','hybrid_script','hybrid_adapt','assemble','hybrid_voice','hybrid_mix','finished','auto_publish'];
+const dashboardAgentIds=['analyze','script','adapt','unified_script','assemble','hybrid_voice','hybrid_mix','finished'];
 let services=[];
 function esc(value){return String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function cardHtml(service){return `<article class="card"><div class="top"><span class="port">AGENT · ${esc(new URL(service.url).port)}</span><span class="status ${service.running?'on':''}">${service.running?'运行中':'未启动'}</span></div><h2>${esc(service.label)}</h2><div class="description">${esc(service.description)}</div><div class="actions"><a class="button" href="${esc(service.url)}" target="_blank" rel="noreferrer">打开</a></div></article>`}
-function render(){const dashboardServices=dashboardAgentIds.map(id=>services.find(item=>item.id===id)).filter(Boolean);agentsHost.innerHTML=dashboardServices.map(cardHtml).join('');const count=dashboardServices.filter(service=>service.running).length;summary.textContent=`${count} / ${dashboardServices.length} 个主力 Agent 运行中`;}
+function render(){const dashboardServices=dashboardAgentIds.map(id=>services.find(item=>item.id===id)).filter(Boolean);agentsHost.innerHTML=dashboardServices.map(cardHtml).join('')+'<article class="card"><div class="top"><span class="port">TIKTOK STUDIO</span></div><h2>评论管理</h2><div class="description">按比特浏览器窗口采集评论，查看各账号的留言和视频标题</div><div class="actions"><a class="button" href="/comments">打开</a></div></article>';const count=dashboardServices.filter(service=>service.running).length;summary.textContent=`${count} / ${dashboardServices.length} 个主力 Agent 运行中`;}
 async function refresh(){try{const r=await fetch('/api/agent-services');const data=await r.json();services=data.services;render()}catch(e){summary.textContent='服务状态读取失败'}}
 refresh();setInterval(refresh,4000);
 </script></body></html>"""
@@ -688,13 +748,8 @@ ROUTE_TO_SERVICE = {
     "/adapt": "adapt",
     "/assemble": "assemble",
     "/finished": "finished",
-    "/rewrite": "rewrite",
-    "/hybrid-adapt": "hybrid_adapt",
     "/hybrid-mix": "hybrid_mix",
-    "/hybrid-analyze": "hybrid_analyze",
-    "/hybrid-script": "hybrid_script",
     "/hybrid-voice": "hybrid_voice",
-    "/auto-publish": "auto_publish",
     "/unified-script": "unified_script",
 }
 
@@ -716,8 +771,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
-        if path == "/":
-            body = INDEX_HTML.encode("utf-8")
+        if path in ("/", "/comments", "/comments/logs"):
+            page = "comment_logs.html" if path == "/comments/logs" else "comments.html"
+            body = INDEX_HTML.encode("utf-8") if path == "/" else (ROOT / page).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -743,6 +799,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif path in {"/api/agent-services", "/api/status"}:
             self.send_json(200, services_payload())
+        elif path in ("/api/comments", "/api/comments/profiles", "/api/comments/logs"):
+            self.send_json(*comments_request(path))
         elif path == "/api/global-paths":
             self.send_json(200, global_paths_payload())
         elif path == "/api/global-ai-settings":
@@ -763,7 +821,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         try:
-            if path == "/api/global-paths":
+            if path == "/api/comments/sync":
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("需要 JSON 请求")
+                self.send_json(*comments_request(path, {"profile_id": self.read_json().get("profile_id")}))
+            elif path in ("/api/comments/preview", "/api/comments/execute"):
+                origin = urlparse(self.headers.get("Origin", ""))
+                if (self.headers.get_content_type() != "application/json"
+                        or origin.netloc != self.headers.get("Host")
+                        or origin.hostname not in ("127.0.0.1", "localhost", "::1")):
+                    raise ValueError("请从本机评论管理页预览和确认")
+                self.send_json(*comments_request(path, self.read_json()))
+            elif path == "/api/global-paths":
                 payload = self.read_json()
                 self.send_json(200, save_global_paths(payload.get("paths")))
             elif path == "/api/global-ai-settings":
@@ -795,6 +864,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    migrated_seedance_count = migrate_seedance_split_settings()
+    if migrated_seedance_count:
+        print(f"已拆分迁移 {migrated_seedance_count} 项 Seedance 图片/视频配置", flush=True)
     migration_status = global_ai_migration_payload().get("status")
     migrated_secret_count = 0 if migration_status == "pending" else migrate_global_ai_secrets()
     if migrated_secret_count:

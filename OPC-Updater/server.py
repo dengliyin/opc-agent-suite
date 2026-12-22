@@ -33,28 +33,22 @@ CORE_SERVICES = (
     "script-adaptation",
     "video-generation",
     "finished-video-manager",
-    "product-script-rewrite",
-    "hybrid-script-adaptation",
     "hybrid-video-mixer",
-    "hybrid-script-analysis",
-    "hybrid-script-generation",
     "hybrid-audio-generation",
-    "auto-publish-pipeline",
     "unified-script-agent",
 )
 
 AI_RESTART_GROUPS = {
-    "video_analysis": ("script-analysis", "hybrid-script-analysis"),
+    "video_analysis": ("script-analysis",),
     "text": (
         "script-generation",
         "script-adaptation",
-        "product-script-rewrite",
-        "hybrid-script-adaptation",
-        "hybrid-script-generation",
         "unified-script-agent",
     ),
     "otu": ("video-generation",),
     "grok": ("video-generation",),
+    "seedance_image": ("video-generation",),
+    "seedance_video": ("video-generation",),
 }
 
 _state_lock = threading.Lock()

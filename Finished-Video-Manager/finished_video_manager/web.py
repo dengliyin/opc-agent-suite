@@ -15,15 +15,19 @@ import time
 import unicodedata
 import urllib.request
 import urllib.parse
+from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from opc_shared.ui_theme import send_theme_css
 from opc_shared.vault_snapshot import cached_or_empty, load_snapshot, refresh_snapshot
 
-from .publish_queue import PublishQueue
+from . import comment_execution, comments
+from .photo_library import photo_file_revision, safe_photo_path, scan_photo_groups, trash_photo_groups, trash_single_photo
+from .photo_page import PHOTO_PAGE_HTML
+from .publish_queue import REEL_PLATFORMS, PublishQueue, require_tiktok_platform, require_video_platform
 
 
 HOST = "127.0.0.1"
@@ -48,6 +52,7 @@ FINISHED_VIDEO_ROOT = Path(
         str(VAULT_ROOT / "wiki" / "视频" / "成品视频"),
     )
 ).expanduser()
+FINISHED_PHOTO_ROOT = VAULT_ROOT / "wiki" / "图文" / "成品图文"
 TITLE_LIBRARY_ROOT = Path(
     os.environ.get(
         "VIDEO_TITLE_LIBRARY_ROOT",
@@ -56,7 +61,10 @@ TITLE_LIBRARY_ROOT = Path(
 ).expanduser()
 PRODUCT_INFO_ROOT = VAULT_ROOT / "wiki" / "产品" / "产品信息"
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm"}
+COMMENT_LOCK = threading.Lock()
+COMMENT_BATCH = comment_execution.Batch()
 PUBLISH_LOCK = threading.Lock()
+PHOTO_LIBRARY_LOCK = threading.Lock()
 PUBLISH_QUEUE: PublishQueue | None = None
 _FINISHED_VIDEO_INDEX_LOCK = threading.Lock()
 _FINISHED_VIDEO_INDEX_ROOT: Path | None = None
@@ -68,6 +76,9 @@ STORAGE_FAILURE_LIMIT = 3
 STORAGE_STARTUP_RETRY_SECONDS = 30
 BITBROWSER_CDP_CONNECT_ATTEMPTS = 5
 BITBROWSER_CDP_RETRY_SECONDS = 1.0
+TIKTOK_UPLOAD_TIMEOUT_SECONDS = 15 * 60
+TIKTOK_HASHTAG_SUGGESTION_TIMEOUT_SECONDS = 15
+TIKTOK_PRODUCT_NAME_TIMEOUT_MS = 60_000
 
 
 def ffmpeg_path() -> Path:
@@ -576,6 +587,17 @@ def text_response(handler: BaseHTTPRequestHandler, status: int, text: str, conte
     handler.wfile.write(body)
 
 
+def serve_photo(handler: BaseHTTPRequestHandler, path: Path) -> None:
+    with path.open("rb") as file:
+        handler.send_response(200)
+        handler.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        handler.send_header("Content-Length", str(os.fstat(file.fileno()).st_size))
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Cache-Control", "no-cache")
+        handler.end_headers()
+        shutil.copyfileobj(file, handler.wfile)
+
+
 def safe_video_path(value: str) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():
@@ -709,30 +731,50 @@ def list_bitbrowser_profiles() -> dict[str, Any]:
                 **parsed_name,
             }
         )
+    def natural_key(value: str) -> list[Any]:
+        return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", value)]
+
     profiles.sort(
         key=lambda profile: (
             re.fullmatch(r"[A-Z]{2}", str(profile.get("country", ""))) is None,
             str(profile.get("country", ""))
             if re.fullmatch(r"[A-Z]{2}", str(profile.get("country", "")))
             else "",
-            -int(profile["seq"]) if str(profile.get("seq", "")).isdigit() else 0,
+            natural_key(str(profile.get("store_name", ""))),
+            natural_key(str(profile.get("account_type", ""))),
             str(profile.get("name", "")).casefold(),
+            str(profile.get("id", "")),
         )
     )
     return {"profiles": profiles, "total": data.get("totalNum", len(profiles))}
 
 
-def published_record_by_path(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    published: dict[str, dict[str, Any]] = {}
+VideoRecordIndex = dict[str | tuple[str, str], dict[str, dict[str, Any]]]
+
+
+def video_record_index(records: list[dict[str, Any]]) -> VideoRecordIndex:
+    published: VideoRecordIndex = {}
     for record in records:
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or record.get("content_type", "video") != "video":
             continue
-        if record.get("status") != "published":
+        platform = record.get("platform", "tiktok")
+        if record.get("status") != "published" or platform not in ("tiktok", "facebook", "instagram"):
             continue
-        video_path = str(record.get("video_path", ""))
+        video_path = record.get("video_path")
         if video_path:
-            published[video_path] = record
+            published.setdefault(video_path, {})[platform] = record
+            published.setdefault(video_identity(Path(video_path)), {}).setdefault(platform, record)
     return published
+
+
+def video_publish_fields(path: Path, index: VideoRecordIndex) -> dict[str, Any]:
+    # Merge old vault paths with the current path; exact matches take precedence per platform.
+    by_platform = index.get(video_identity(path), {}) | index.get(path.as_posix(), {})
+    return {
+        "published_platforms": sorted(by_platform),
+        "published": "tiktok" in by_platform,  # Compatibility with TikTok-only clients.
+        "published_record": by_platform.get("tiktok"),
+    }
 
 
 def product_id_for_account(config: dict[str, Any], product_code: str, country: str, account: dict[str, Any]) -> str:
@@ -800,6 +842,85 @@ def connect_bitbrowser_cdp(playwright: Any, profile_id: str, execution_mode: str
     ) from last_error
 
 
+def comment_profiles() -> list[dict]:
+    return [
+        {key: profile.get(key) for key in ("id", "seq", "name")}
+        for profile in list_bitbrowser_profiles()["profiles"]
+        if profile.get("id") and urllib.parse.urlsplit(profile.get("platform") or "").hostname in {"www.tiktok.com", "tiktok.com"}
+    ]
+
+
+def close_comment_window(profile_id: str) -> None:
+    if PUBLISH_LOCK.locked():
+        raise RuntimeError("正在发布，已保留窗口")
+    close_bitbrowser_profile({"profile_id": profile_id})
+    for _ in range(10):
+        status = bitbrowser_post("/browser/ports", {}, timeout=3)
+        if not status.get("success") or not isinstance(status.get("data"), dict):
+            break
+        if profile_id not in status["data"]:
+            return
+        time.sleep(0.3)
+    raise RuntimeError("未确认窗口已关闭")
+
+
+def comment_browser(pw, profile_id):
+    ports = bitbrowser_post("/browser/ports", {}).get("data") or {}
+    if profile_id in ports:
+        endpoint = normalize_cdp_endpoint(f"127.0.0.1:{int(ports[profile_id])}")
+        return pw.chromium.connect_over_cdp(endpoint, timeout=15000)
+    return connect_bitbrowser_cdp(pw, profile_id)
+
+
+@contextmanager
+def execution_window(item):
+    from playwright.sync_api import sync_playwright
+
+    profile_id = item["profile_id"]
+    if PUBLISH_LOCK.locked() or publish_task_is_running():
+        raise ValueError("正在发布，已跳过")
+    if not any(p["id"] == profile_id and p["seq"] == item["seq"] and p["name"] == item["name"]
+               for p in comment_profiles()):
+        raise ValueError("窗口信息已变化，请重新采集")
+    with sync_playwright() as pw:
+        browser = comment_browser(pw, profile_id)
+        try:
+            if len(browser.contexts) != 1:
+                raise ValueError("无法确认浏览器会话")
+            yield browser
+        finally:
+            close_comment_window(profile_id)
+
+
+def sync_comments(profile_id: str) -> dict:
+    from playwright.sync_api import Error, sync_playwright
+
+    profile = next((p for p in comment_profiles() if p["id"] == profile_id), None)
+    if not profile:
+        raise ValueError("请选择有效的 TikTok 窗口")
+    if not COMMENT_LOCK.acquire(blocking=False):
+        raise ValueError("已有评论采集任务，请稍后再试")
+    try:
+        if PUBLISH_LOCK.locked():
+            raise ValueError("正在发布，请稍后再采集")
+        with sync_playwright() as pw:
+            browser = comment_browser(pw, profile_id)
+            result = comments.collect(browser)
+        saved = comments.save(DATA_ROOT / "comments.sqlite3", profile, *result)
+        saved["browser_closed"] = False
+        if saved["complete"]:
+            try:
+                close_comment_window(profile_id)
+                saved["browser_closed"] = True
+            except (OSError, RuntimeError, ValueError) as exc:
+                saved["close_error"] = str(exc) or "关闭窗口失败"
+        return saved
+    except (Error, RuntimeError, json.JSONDecodeError) as exc:
+        raise ValueError("采集失败，请检查比特浏览器窗口、Studio 登录状态和网络") from exc
+    finally:
+        COMMENT_LOCK.release()
+
+
 def find_tiktok_upload_page(context: Any) -> Any | None:
     pages = [
         page
@@ -836,9 +957,9 @@ def visible_tiktok_caption_input(page: Any) -> Any | None:
     return None
 
 
-def fill_tiktok_caption(page: Any, caption: str) -> bool:
+def fill_tiktok_caption(page: Any, caption: str) -> dict[str, Any] | None:
     if not caption:
-        return False
+        return None
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         locator = visible_tiktok_caption_input(page)
@@ -846,34 +967,41 @@ def fill_tiktok_caption(page: Any, caption: str) -> bool:
             break
         page.wait_for_timeout(500)
     else:
-        return False
+        return None
 
     hashtags = re.findall(r"(?<!\S)#[^\s#]+", caption)
     plain_text = re.sub(r"(?<!\S)#[^\s#]+", "", caption)
     plain_text = re.sub(r"\s+", " ", plain_text).strip()
     if not replace_caption_text(page, locator, plain_text):
-        return False
+        return None
 
+    expected = plain_text
+    recognized: list[str] = []
+    skipped: list[str] = []
     for hashtag in hashtags:
         hashtag = unicodedata.normalize("NFC", hashtag)
         locator = visible_tiktok_caption_input(page)
         if not locator:
-            return False
+            return None
         focus_tiktok_caption_end(locator)
         if caption_text(locator):
             page.keyboard.press("Space")
         type_tiktok_hashtag(page, hashtag)
-        if not select_tiktok_hashtag_suggestion(page, locator, hashtag):
-            return False
+        if select_tiktok_hashtag_suggestion(page, locator, hashtag):
+            recognized.append(hashtag)
+            expected = f"{expected} {hashtag}".strip()
+        elif remove_unrecognized_tiktok_hashtag(page, locator, expected, recognized, hashtag):
+            skipped.append(hashtag)
+        else:
+            return None
 
-    expected = re.sub(r"\s+", " ", caption).strip()
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         locator = visible_tiktok_caption_input(page)
-        if locator and captions_match(caption_text(locator), expected) and tiktok_hashtags_are_mentions(locator, hashtags):
-            return True
+        if locator and captions_match(caption_text(locator), expected) and tiktok_hashtags_are_mentions(locator, recognized):
+            return {"caption": expected, "skipped_hashtags": skipped}
         page.wait_for_timeout(250)
-    return False
+    return None
 
 
 def focus_tiktok_caption_end(locator: Any) -> None:
@@ -912,45 +1040,45 @@ def normalize_hashtag(value: str) -> str:
 
 
 def select_tiktok_hashtag_suggestion(page: Any, locator: Any, hashtag: str) -> bool:
-    hashtag = unicodedata.normalize("NFC", hashtag)
-    existing_count = locator.locator('[data-testid="mentionText"]').count()
-    candidates = [hashtag]
-    if hashtag.casefold() != hashtag:
-        candidates.append(hashtag.casefold())
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-    for candidate_index, candidate in enumerate(candidates):
-        if candidate_index:
-            focus_tiktok_caption_end(locator)
-            for _ in hashtag:
-                page.keyboard.press("Backspace")
-            type_tiktok_hashtag(page, candidate)
-
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            options = page.locator('[role="option"].hashtag-suggestion-item')
-            for index in range(options.count()):
-                option = options.nth(index)
-                if not option.is_visible():
+    mentions = locator.locator('[data-testid="mentionText"]')
+    existing_count = mentions.count()
+    deadline = time.monotonic() + TIKTOK_HASHTAG_SUGGESTION_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if mentions.count() > existing_count:
+            return True
+        options = page.locator('[role="option"].hashtag-suggestion-item')
+        for index in range(options.count()):
+            option = options.nth(index)
+            if not option.is_visible():
+                continue
+            topic = option.locator('.hash-tag-topic')
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                break
+            try:
+                if topic.count() != 1:
                     continue
-                topic = option.locator('.hash-tag-topic')
-                if topic.count() != 1 or normalize_hashtag(topic.first.inner_text()) != normalize_hashtag(candidate):
+                label = topic.first.inner_text(timeout=min(5000, remaining_ms))
+                if normalize_hashtag(label) != normalize_hashtag(hashtag):
                     continue
-                option.click(force=True, timeout=5000)
-                page.wait_for_timeout(300)
-                if locator.locator('[data-testid="mentionText"]').count() > existing_count:
-                    return True
-            page.wait_for_timeout(250)
-    return False
+                option.click(force=True, timeout=min(5000, remaining_ms))
+            except PlaywrightTimeoutError:
+                continue
+            page.wait_for_timeout(300)
+            if mentions.count() > existing_count:
+                return True
+        page.wait_for_timeout(250)
+    return mentions.count() > existing_count
 
 
 def tiktok_hashtags_are_mentions(locator: Any, hashtags: list[str]) -> bool:
-    if not hashtags:
-        return True
     mentions = [
         normalize_hashtag(value)
         for value in locator.locator('[data-testid="mentionText"]').all_inner_texts()
     ]
-    return all(normalize_hashtag(hashtag) in mentions for hashtag in hashtags)
+    return mentions == [normalize_hashtag(hashtag) for hashtag in hashtags]
 
 
 def caption_text(locator: Any) -> str:
@@ -969,6 +1097,41 @@ def captions_match(actual: str, expected: str) -> bool:
         return re.sub(r"(?<!\S)#[^\s#]+", lambda match: match.group(0).casefold(), value)
 
     return normalize(actual) == normalize(expected)
+
+
+def remove_unrecognized_tiktok_hashtag(
+    page: Any, locator: Any, expected_caption: str, recognized_hashtags: list[str], hashtag: str
+) -> bool:
+    if not tiktok_hashtags_are_mentions(locator, recognized_hashtags):
+        return False
+    current = caption_text(locator)
+    if captions_match(current, expected_caption):
+        return True
+    prefix, _, tail = current.rpartition(" ")
+    if not captions_match(prefix, expected_caption) or normalize_hashtag(tail) != normalize_hashtag(hashtag):
+        return False
+
+    # Select only the verified raw suffix, without counting Unicode keypresses.
+    focus_tiktok_caption_end(locator)
+    if not locator.evaluate(
+        """(el, tail) => {
+            const selection = window.getSelection();
+            for (let i = 0; i <= tail.length + 4; i++) {
+                if (!el.contains(selection.focusNode)) return false;
+                const text = selection.toString().trim();
+                if (text === tail) return true;
+                if (!tail.endsWith(text)) return false;
+                selection.modify('extend', 'backward', 'character');
+            }
+            return false;
+        }""",
+        tail,
+    ):
+        return False
+    page.keyboard.press("Backspace")
+    return captions_match(caption_text(locator), expected_caption) and tiktok_hashtags_are_mentions(
+        locator, recognized_hashtags
+    )
 
 
 def replace_caption_text(page: Any, locator: Any, caption: str) -> bool:
@@ -1037,6 +1200,20 @@ def replace_caption_text(page: Any, locator: Any, caption: str) -> bool:
     return False
 
 
+def bitbrowser_video_path(video_path: Path) -> str:
+    host_root = os.environ.get("OPC_HOST_VAULT_ROOT", "").strip()
+    if not host_root:
+        if VAULT_ROOT == Path("/vault"):
+            raise RuntimeError("Docker 大视频上传缺少 OPC_HOST_VAULT_ROOT，不能把 /vault 路径交给本机浏览器")
+        return str(video_path)
+    try:
+        relative = video_path.resolve().relative_to(VAULT_ROOT.resolve())
+    except ValueError as exc:
+        raise RuntimeError("视频不在已映射的资料库内，无法确定本机浏览器文件路径") from exc
+    root = PureWindowsPath(host_root) if re.match(r"^[A-Za-z]:[\\/]|^\\\\", host_root) else Path(host_root)
+    return str(root.joinpath(*relative.parts))
+
+
 def select_tiktok_video(page: Any, video_path: Path) -> str:
     def set_file_via_cdp(selector: str, index: int) -> None:
         session = page.context.new_cdp_session(page)
@@ -1050,7 +1227,7 @@ def select_tiktok_video(page: Any, video_path: Path) -> str:
                 raise RuntimeError(f"CDP 没有找到视频文件输入控件：{selector}:{index}")
             session.send(
                 "DOM.setFileInputFiles",
-                {"nodeId": nodes[index], "files": [video_path.as_posix()]},
+                {"nodeId": nodes[index], "files": [bitbrowser_video_path(video_path)]},
             )
         finally:
             session.detach()
@@ -1180,52 +1357,100 @@ def wait_for_tiktok_upload_ready(page: Any, timeout_ms: int = 180000) -> str:
     )
 
 
-def dismiss_tiktok_upload_preview_dialog(page: Any) -> bool:
-    """Dismiss the first-use upload preview dialog by clicking its backdrop."""
-    try:
-        target = page.evaluate(
-            """() => {
-                const visible = element => {
-                    if (!element) return false;
-                    const rect = element.getBoundingClientRect();
-                    const style = getComputedStyle(element);
-                    return rect.width > 0 && rect.height > 0
-                        && style.display !== 'none' && style.visibility !== 'hidden';
-                };
-                const overlays = Array.from(document.querySelectorAll(
-                    '.TUXModal-overlay[data-transition-status="open"]'
-                )).filter(visible);
-                const overlay = overlays[overlays.length - 1];
-                if (!overlay) return null;
-                const dialogs = Array.from(overlay.querySelectorAll(
-                    '[role="dialog"], .TUXModal-content'
-                )).filter(visible);
-                const dialog = dialogs[dialogs.length - 1];
-                if (!dialog) return null;
-                const rect = dialog.getBoundingClientRect();
-                const points = [
-                    [8, 8],
-                    [window.innerWidth - 8, 8],
-                    [8, window.innerHeight - 8],
-                    [window.innerWidth - 8, window.innerHeight - 8]
-                ];
-                const point = points.find(([x, y]) =>
-                    x < rect.left || x > rect.right || y < rect.top || y > rect.bottom
-                );
-                return point ? { x: point[0], y: point[1] } : null;
-            }"""
-        )
-        if not target:
-            return False
-        page.mouse.click(float(target["x"]), float(target["y"]))
-        page.wait_for_timeout(500)
-        return True
-    except Exception:
+def tiktok_automatic_checks_dialog(page: Any) -> Any:
+    title = re.compile(
+        r"^(?:Turn on automatic content checks|"
+        r"(?:Aktifkan|Nyalakan) (?:pemeriksaan|pengecekan) konten (?:secara )?otomatis|"
+        r"(?:Hidupkan|Aktifkan|Dayakan) (?:semakan|pemeriksaan) kandungan automatik|"
+        r"I-on ang (?:mga )?(?:awtomatikong (?:pagsusuri|pag[- ]?check) (?:ng |sa )?(?:content|nilalaman)|"
+        r"automatic content checks)|Paganahin ang (?:mga )?awtomatikong pagsusuri (?:ng |sa )?(?:content|nilalaman))\?$",
+        re.I,
+    )
+    music = re.compile(
+        r"^(?:Music copyright(?: check)?|Pemeriksaan hak cipta musik|"
+        r"(?:Semakan|Pemeriksaan) hak cipta muzik|"
+        r"(?:Pag[- ]?check|Pagsusuri) (?:sa |ng )?copyright ng musika)$", re.I,
+    )
+    content = re.compile(
+        r"^(?:Content check lite|Pemeriksaan konten (?:Lite|ringan)|"
+        r"Semakan kandungan (?:Lite|ringkas)|(?:Pag[- ]?check|Pagsusuri) (?:ng )?content lite)$", re.I,
+    )
+    enable = re.compile(r"^\s*(?:Turn on|Aktifkan|Nyalakan|Hidupkan|Dayakan|I-on|Paganahin)\s*$", re.I)
+    return page.get_by_text(title).filter(visible=True).locator(
+        "xpath=ancestor::*[@role='dialog' or @aria-modal='true' or "
+        "contains(concat(' ', normalize-space(@class), ' '), ' TUXModal-content ')][1]"
+    ).filter(visible=True).filter(
+        has=page.get_by_text(music).or_(page.get_by_text(content)).filter(visible=True)
+    ).filter(has=page.get_by_role("button", name=enable).filter(visible=True))
+
+
+def cancel_tiktok_automatic_checks(page: Any) -> bool:
+    dialog = tiktok_automatic_checks_dialog(page)
+    if dialog.count() == 0:
         return False
+    if dialog.count() != 1:
+        raise RuntimeError("自动内容检查引导不唯一，未自动点击")
+    cancel = dialog.get_by_role(
+        "button", name=re.compile(r"^(?:Cancel|Batal|Batalkan|Kanselahin)$", re.I)
+    ).filter(visible=True)
+    if cancel.count() != 1:
+        raise RuntimeError("自动内容检查引导未找到唯一的取消按钮，未自动点击")
+    if not cancel.is_enabled() or cancel.get_attribute("aria-disabled") == "true":
+        raise RuntimeError("自动内容检查引导的取消按钮不可用，未自动点击")
+    original = dialog.element_handle(timeout=5000)
+    if original is None:
+        raise RuntimeError("自动内容检查引导已变化，请重新确认页面")
+    try:
+        cancel.click(timeout=5000)
+        original.wait_for_element_state("hidden", timeout=5000)
+    except Exception as exc:
+        raise RuntimeError("未能关闭自动内容检查引导，未自动确认其他选项") from exc
+    return True
+
+
+def dismiss_tiktok_upload_preview_dialog(page: Any) -> bool:
+    """Cancel the optional checks prompt, then dismiss only the new-editor tour."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    cancelled = cancel_tiktok_automatic_checks(page)
+    guide = page.locator('.tutorial-tooltip:has(img[src*="/example."]):visible')
+    if cancelled:
+        # The second layer can be revealed asynchronously, or not offered at all.
+        try:
+            guide.wait_for(state="visible", timeout=1500)
+        except PlaywrightTimeoutError:
+            return True
+    if not guide.count():
+        return cancelled
+    overlay = page.locator('.react-joyride__overlay[data-test-id="overlay"]:visible')
+    if guide.count() != 1 or page.locator("#open-new-editor").count() != 1 or overlay.count() != 1:
+        raise RuntimeError("未能确认视频编辑器新手引导的遮罩，未自动点击")
+    # Joyride may cover the whole document rather than just the viewport.
+    # Click only a visible point whose topmost element is the backdrop itself.
+    point = overlay.evaluate("""el => {
+        const r = el.getBoundingClientRect();
+        for (const y of [8, innerHeight / 2, innerHeight - 8]) {
+            for (const x of [8, innerWidth / 2, innerWidth - 8]) {
+                if (document.elementFromPoint(x, y) === el)
+                    return {x: x - r.left - el.clientLeft, y: y - r.top - el.clientTop};
+            }
+        }
+        return null;
+    }""")
+    if not point:
+        raise RuntimeError("视频编辑器新手引导被其他界面遮挡，未自动点击")
+    try:
+        overlay.click(position=point, timeout=3000)
+        guide.wait_for(state="hidden", timeout=3000)
+        overlay.wait_for(state="hidden", timeout=3000)
+    except PlaywrightTimeoutError as exc:
+        raise RuntimeError("视频编辑器新手引导未关闭，停止后续操作") from exc
+    return True
 
 
 def confirm_tiktok_ai_disclosure_dialog(page: Any) -> bool:
     """Confirm TikTok's one-time AI-content disclosure dialog when present."""
+    dismiss_tiktok_upload_preview_dialog(page)
     try:
         clicked = page.evaluate(
             """() => {
@@ -1239,7 +1464,7 @@ def confirm_tiktok_ai_disclosure_dialog(page: Any) -> bool:
                     '.TUXModal-overlay[data-transition-status="open"]'
                 )).filter(visible);
                 const overlay = overlays[overlays.length - 1];
-                if (!overlay) return false;
+                if (!overlay || overlay.querySelector('.modal-form .item-label .item-switch')) return false;
                 const buttons = Array.from(overlay.querySelectorAll(
                     'button.TUXButton--primary, button[data-type="primary"]'
                 )).filter(button => visible(button)
@@ -1305,9 +1530,29 @@ def set_tiktok_ai_label(page: Any, enabled: bool) -> bool:
         return False
 
 
+def confirm_tiktok_music_copyright_stop(page: Any) -> None:
+    title_pattern = re.compile(
+        r"^(?:Stop (?:the )?(?:(?:music )?copyright check(?:ing)?|checking (?:music )?copyright)|"
+        r"Hentikan (?:pemeriksaan|semakan) hak cipta(?: muzik)?|"
+        r"(?:Itigil|Ihinto) (?:ang )?(?:pag[- ]?check|pagsusuri) (?:ng |sa )?"
+        r"(?:copyright|karapatang[- ]ari)(?: ng musika)?)\?$", re.I
+    )
+    stop_pattern = re.compile(r"^(?:Stop|Berhenti|Hentikan|Itigil|Ihinto)$", re.I)
+    title = page.get_by_text(title_pattern).filter(visible=True)
+    if not title.count():
+        return
+    dialog = title.locator("xpath=ancestor::*[.//button][1]")
+    stop = dialog.get_by_role("button", name=stop_pattern).filter(visible=True)
+    if stop.count() != 1:
+        raise RuntimeError("版权检查确认框未找到唯一的停止按钮，未自动确认")
+    stop.click(timeout=5000)
+    dialog.wait_for(state="hidden", timeout=5000)
+
+
 def disable_tiktok_switch(page: Any, labels: tuple[str, ...]) -> bool:
     found_label = False
     try:
+        confirm_tiktok_music_copyright_stop(page)
         for text in labels:
             matches = page.get_by_text(text, exact=True)
             for index in range(matches.count()):
@@ -1338,10 +1583,12 @@ def disable_tiktok_switch(page: Any, labels: tuple[str, ...]) -> bool:
                 try:
                     control.click()
                 except Exception:
-                    pass
+                    # The first-use layers may have appeared after the editor was ready.
+                    dismiss_tiktok_upload_preview_dialog(page)
                 page.wait_for_timeout(500)
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
+                    confirm_tiktok_music_copyright_stop(page)
                     state = str(thumb.get_attribute("data-state") or "").lower()
                     checked_class = "Switch__thumb--checked-true" in str(
                         thumb.get_attribute("class") or ""
@@ -1354,7 +1601,7 @@ def disable_tiktok_switch(page: Any, labels: tuple[str, ...]) -> bool:
                     try:
                         control.click()
                     except Exception:
-                        pass
+                        dismiss_tiktok_upload_preview_dialog(page)
                     page.wait_for_timeout(500)
                 return False
         return not found_label
@@ -1455,9 +1702,15 @@ def click_visible_tiktok_button(page: Any, text: str, *, rightmost: bool = True)
 
 
 def click_tiktok_dialog_primary_button(page: Any) -> bool:
+    # A delayed onboarding prompt must never be confirmed as a product/post action.
+    dismissed_onboarding = dismiss_tiktok_upload_preview_dialog(page)
     clicked = page.evaluate(
-        """() => {
-            const candidates = Array.from(document.querySelectorAll('button.TUXButton--primary')).map(button => {
+        """afterOnboarding => {
+            const candidates = Array.from(document.querySelectorAll('button.TUXButton--primary')).filter(button => {
+                const dialog = button.closest('[role="dialog"], [aria-modal="true"], .TUXModal-content');
+                return (!afterOnboarding || dialog) && !button.closest('.tutorial-tooltip')
+                    && !dialog?.querySelector('.modal-form .item-label .item-switch');
+            }).map(button => {
                 const rect = button.getBoundingClientRect();
                 const style = getComputedStyle(button);
                 const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
@@ -1474,20 +1727,36 @@ def click_tiktok_dialog_primary_button(page: Any) -> bool:
             if (!chosen) return false;
             chosen.button.click();
             return true;
-        }"""
+        }""",
+        dismissed_onboarding,
     )
     if clicked:
         page.wait_for_timeout(800)
     return bool(clicked)
 
 
-def visible_tiktok_product_name_input(page: Any) -> Any | None:
-    candidates = page.locator('input.TUXTextInputCore-input:not([placeholder])')
-    for index in range(candidates.count() - 1, -1, -1):
-        candidate = candidates.nth(index)
-        if candidate.is_visible() and candidate.is_enabled():
-            return candidate
-    return None
+def confirm_tiktok_product_name(page: Any, short_name: str) -> None:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    label = re.compile(
+        r"^(?:Product name|Nama produk|Pangalan ng produkto|商品名称|商品名稱|商品名|"
+        r"Tên sản phẩm|ชื่อสินค้า|Nombre del producto)$", re.I
+    )
+    add = re.compile(r"^(?:Add|Tambah|Tambahkan|Idagdag|Magdagdag|添加|新增|Thêm|เพิ่ม|Agregar|Añadir)$", re.I)
+    # The link-type dialog can remain visible behind the product-name dialog.
+    dialog = page.get_by_role("dialog").filter(has=page.get_by_role("textbox", name=label))
+    name_input = dialog.get_by_role("textbox", name=label).filter(visible=True)
+    try:
+        name_input.fill(short_name, timeout=TIKTOK_PRODUCT_NAME_TIMEOUT_MS)
+    except PlaywrightTimeoutError as exc:
+        raise RuntimeError("等待商品名称输入框可编辑超时，未添加商品") from exc
+    if name_input.input_value(timeout=3000).strip() != short_name:
+        raise RuntimeError("商品简称没有完整写入")
+    try:
+        dialog.get_by_role("button", name=add).click(timeout=min(TIKTOK_PRODUCT_NAME_TIMEOUT_MS, 10000))
+        dialog.wait_for(state="hidden", timeout=15000)
+    except PlaywrightTimeoutError as exc:
+        raise RuntimeError("商品名称确认弹窗未能完成添加，停止发布") from exc
 
 
 def click_main_add_link_button(page: Any) -> bool:
@@ -1569,20 +1838,7 @@ def add_tiktok_product_link(page: Any, product_id: str, product_short_name: str)
     if not click_tiktok_dialog_primary_button(page):
         raise RuntimeError("商品选择页没有找到主操作按钮")
 
-    deadline = time.monotonic() + 15
-    name_input = None
-    while time.monotonic() < deadline:
-        name_input = visible_tiktok_product_name_input(page)
-        if name_input:
-            break
-        page.wait_for_timeout(250)
-    if not name_input:
-        raise RuntimeError("商品名称确认弹窗没有找到输入框")
-    name_input.fill(product_short_name)
-    if str(name_input.input_value()).strip() != product_short_name:
-        raise RuntimeError("商品简称没有完整写入")
-    if not click_tiktok_dialog_primary_button(page):
-        raise RuntimeError("商品名称确认弹窗没有找到添加按钮")
+    confirm_tiktok_product_name(page, product_short_name)
 
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
@@ -1620,6 +1876,7 @@ def ensure_tiktok_public_visibility(page: Any) -> bool:
             return False
         if state.get("selected"):
             trigger.first.evaluate("el => el.click()")
+            return True
         page.wait_for_timeout(300)
         trigger.first.evaluate("el => el.click()")
         page.wait_for_timeout(300)
@@ -1637,9 +1894,31 @@ def ensure_tiktok_public_visibility(page: Any) -> bool:
         return False
 
 
-def wait_for_tiktok_upload_complete(page: Any, timeout_seconds: int = 180) -> bool:
+def raise_for_tiktok_upload_error(page: Any) -> None:
+    titles = page.get_by_text(re.compile(
+        r"^(?:Hindi ma-upload|Couldn['’]t upload(?: video)?|Unable to upload(?: video)?|"
+        r"Could not upload(?: video)?|Tidak (?:dapat|bisa) mengunggah(?: video)?|"
+        r"Gagal mengunggah(?: video)?|Tidak dapat memuat naik(?: video)?|"
+        r"Gagal memuat naik(?: video)?|无法上传|上传失败)[.!。]?$", re.I
+    )).filter(visible=True)
+    if not titles.count():
+        return
+    title = titles.first
+    dialog = title.locator(
+        "xpath=ancestor::*[@role='dialog' or "
+        "contains(concat(' ', normalize-space(@class), ' '), ' TUXModal-overlay ')][1]"
+    )
+    detail = (dialog if dialog.count() else title).inner_text(timeout=2000)
+    raise RuntimeError(f"TikTok 视频上传失败，未发布：{' '.join(detail.split())[:600]}")
+
+
+def wait_for_tiktok_upload_complete(
+    page: Any, timeout_seconds: int = TIKTOK_UPLOAD_TIMEOUT_SECONDS
+) -> bool:
     deadline = time.monotonic() + timeout_seconds
+    next_onboarding_check = 0.0
     while time.monotonic() < deadline:
+        raise_for_tiktok_upload_error(page)
         complete = page.evaluate(
             """() => {
                 const container = document.querySelector('[data-e2e="upload_status_container"]');
@@ -1652,6 +1931,9 @@ def wait_for_tiktok_upload_complete(page: Any, timeout_seconds: int = 180) -> bo
         )
         if complete:
             return True
+        if time.monotonic() >= next_onboarding_check:
+            dismiss_tiktok_upload_preview_dialog(page)
+            next_onboarding_check = time.monotonic() + 2
         page.wait_for_timeout(500)
     return False
 
@@ -1733,6 +2015,7 @@ def append_publish_record(
     country = ((video or {}).get("countries") or [account.get("country", "")])[0] or ""
     record = {
         "status": "published",
+        "platform": "tiktok",
         "video_path": video_path.as_posix(),
         "video_name": video_path.name,
         "product_code": (video or {}).get("product_code", ""),
@@ -1769,6 +2052,7 @@ def publish_tiktok_video(
     result = prepare_tiktok_upload(profile_id, video_value, caption, ai_generated, execution_mode)
     if caption and not result.get("caption_filled"):
         raise RuntimeError("视频已选择，但文案没有被完整替换，停止发布")
+    expected_caption = result["caption"]
 
     try:
         from playwright.sync_api import sync_playwright
@@ -1785,11 +2069,11 @@ def publish_tiktok_video(
         dismiss_tiktok_upload_preview_dialog(page)
         caption_input = visible_tiktok_caption_input(page)
         current_caption = caption_text(caption_input) if caption_input else ""
-        if caption and not captions_match(current_caption, caption):
+        if caption and (not caption_input or not captions_match(current_caption, expected_caption)):
             raise RuntimeError(f"发布文案不匹配，停止发布。当前文案：{current_caption}")
-        hashtags = re.findall(r"(?<!\S)#[^\s#]+", caption)
-        if caption_input and not tiktok_hashtags_are_mentions(caption_input, hashtags):
-            raise RuntimeError("发布文案中的标签没有全部选择为 TikTok hashtag，停止发布")
+        hashtags = re.findall(r"(?<!\S)#[^\s#]+", expected_caption)
+        if caption and not tiktok_hashtags_are_mentions(caption_input, hashtags):
+            raise RuntimeError("发布文案中的标签与已确认的 TikTok 话题不一致，停止发布")
         product_result = (
             add_tiktok_product_link(page, product_id, product_short_name)
             if attach_product
@@ -1804,7 +2088,8 @@ def publish_tiktok_video(
         if not disable_tiktok_content_quick_check(page):
             raise RuntimeError("内容快速检查未能关闭，停止发布")
         if not wait_for_tiktok_upload_complete(page):
-            raise RuntimeError("视频在 180 秒内没有确认上传完成，停止发布")
+            raise RuntimeError("等待视频上传完成已超过 15 分钟，停止发布。请检查 TikTok 上传进度和网络。")
+        dismiss_tiktok_upload_preview_dialog(page)
         publish_result = click_tiktok_publish_button(page)
         record = append_publish_record(
             video_path,
@@ -1865,27 +2150,25 @@ def prepare_tiktok_upload(
             upload_page_ready = wait_for_tiktok_upload_ready(page, timeout_ms=30000)
         upload_method = select_tiktok_video(page, video_path)
         upload_started = wait_for_tiktok_upload_state(page)
+        dismiss_tiktok_upload_preview_dialog(page)
         # Disable the pre-publish recommendation check as soon as its switch
         # appears. Waiting until product/caption setup is complete gives fast
         # checks time to finish and can make TikTok ignore the first click.
         content_quick_check_disabled = disable_tiktok_content_quick_check(page)
         music_copyright_check_disabled = disable_tiktok_music_copyright_check(page)
         caption_pre_filled = False
-        caption_input = visible_tiktok_caption_input(page)
-        if caption and caption_input:
-            caption_plain_text = re.sub(r"(?<!\S)#[^\s#]+", "", caption)
-            caption_plain_text = re.sub(r"\s+", " ", caption_plain_text).strip()
-            caption_pre_filled = replace_caption_text(page, caption_input, caption_plain_text)
         upload_complete = wait_for_tiktok_upload_complete(page) if caption else False
+        if caption and not upload_complete:
+            raise RuntimeError("等待视频上传完成已超过 15 分钟，尚未填写文案。请检查 TikTok 上传进度和网络。")
         if upload_complete:
             page.wait_for_timeout(1500)
             dismiss_tiktok_upload_preview_dialog(page)
-        caption_filled = fill_tiktok_caption(page, caption) if upload_complete else False
-        if caption and upload_complete and not caption_filled:
+        caption_result = fill_tiktok_caption(page, caption) if upload_complete else None
+        if caption and upload_complete and caption_result is None:
             page.wait_for_timeout(1000)
-            caption_filled = fill_tiktok_caption(page, caption)
-        if caption and not caption_filled:
-            raise RuntimeError("视频已选择，但文案没有被完整替换。请不要发布，先检查描述框内容。")
+            caption_result = fill_tiktok_caption(page, caption)
+        if caption and caption_result is None:
+            raise RuntimeError("视频已确认上传完成，但无法核对描述框正文或安全清理未识别标签。")
         ai_label_set = False
         page.bring_to_front()
         return {
@@ -1903,7 +2186,8 @@ def prepare_tiktok_upload(
             "music_copyright_check_disabled": music_copyright_check_disabled,
             "upload_complete": upload_complete,
             "caption_pre_filled": caption_pre_filled,
-            "caption_filled": caption_filled,
+            "caption_filled": caption_result is not None,
+            **(caption_result or {"caption": "", "skipped_hashtags": []}),
             "ai_generated": ai_generated,
             "execution_mode": execution_mode,
             "ai_label_set": ai_label_set,
@@ -2195,7 +2479,7 @@ def scan_finished_videos(libraries: dict[str, dict[str, Any]], records: list[dic
     videos: list[dict[str, Any]] = []
     if not FINISHED_VIDEO_ROOT.exists():
         return videos
-    published_records = published_record_by_path(records)
+    published_records = video_record_index(records)
     paths = sorted(
         (
             path
@@ -2209,12 +2493,6 @@ def scan_finished_videos(libraries: dict[str, dict[str, Any]], records: list[dic
         for path in paths
         if len(path.relative_to(FINISHED_VIDEO_ROOT).parts) == 2
     }
-    published_by_identity: dict[tuple[str, str], dict[str, Any]] = {}
-    for record in records:
-        if not isinstance(record, dict) or record.get("status") != "published" or not record.get("video_path"):
-            continue
-        published_by_identity.setdefault(video_identity(Path(str(record["video_path"]))), record)
-
     for path in paths:
         product_key = path.parent.name
         identity = video_identity(path)
@@ -2228,7 +2506,6 @@ def scan_finished_videos(libraries: dict[str, dict[str, Any]], records: list[dic
             library = next((item for item in libraries.values() if item.get("code") == code), None)
         countries = extract_countries(path.name, product_key)
         stat = path.stat()
-        published_record = published_records.get(path.as_posix()) or published_by_identity.get(identity)
         workflow = relative_parts[0] if len(relative_parts) > 3 else ""
         date = (
             datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d")
@@ -2260,8 +2537,7 @@ def scan_finished_videos(libraries: dict[str, dict[str, Any]], records: list[dic
                     + THUMBNAIL_VERSION
                 ),
                 "has_title_library": library is not None,
-                "published": published_record is not None,
-                "published_record": published_record,
+                **video_publish_fields(path, published_records),
             }
         )
     return videos
@@ -2333,23 +2609,14 @@ def state_for_client() -> dict[str, Any]:
 
 def overlay_live_publish_state(state: dict[str, Any]) -> dict[str, Any]:
     records = load_publish_records()
-    published_by_path = published_record_by_path(records)
-    published_by_identity: dict[tuple[str, str], dict[str, Any]] = {}
-    for record in records:
-        if not isinstance(record, dict) or record.get("status") != "published" or not record.get("video_path"):
-            continue
-        published_by_identity.setdefault(video_identity(Path(str(record["video_path"]))), record)
-
+    published = video_record_index(records)
     result = dict(state)
     videos: list[dict[str, Any]] = []
     for cached_video in state.get("videos") or []:
         if not isinstance(cached_video, dict):
             continue
         video = dict(cached_video)
-        path = str(video.get("path") or "")
-        record = published_by_path.get(path) or published_by_identity.get(video_identity(Path(path)))
-        video["published"] = record is not None
-        video["published_record"] = record
+        video.update(video_publish_fields(Path(video["path"]), published))
         videos.append(video)
     result["videos"] = videos
     result["publish_records"] = records
@@ -2377,7 +2644,9 @@ def cached_state_for_client(refresh: bool = False) -> dict[str, Any]:
                 "warnings": [],
             },
         )
-    return overlay_live_publish_state(state)
+    result = overlay_live_publish_state(state)
+    result["publish_config"] = load_publish_config()
+    return result
 
 
 def get_publish_queue() -> PublishQueue:
@@ -2386,21 +2655,238 @@ def get_publish_queue() -> PublishQueue:
     return PUBLISH_QUEUE
 
 
-def build_queue_tasks(payload: dict[str, Any]) -> list[dict[str, Any]]:
+PHOTO_QUEUE_LABELS = {
+    "pending": "等待发布",
+    "running": "发布中",
+    "published": "已发布",
+    "needs_review": "结果待核对",
+    "failed": "失败",
+}
+
+
+def published_photo_ids(records: list[dict[str, Any]]) -> set[str]:
+    return {
+        str(record["photo_group_id"])
+        for record in records
+        if isinstance(record, dict) and record.get("status") == "published" and record.get("photo_group_id")
+    }
+
+
+def photo_catalogue_payload() -> dict[str, Any]:
+    with PHOTO_LIBRARY_LOCK:
+        catalogue = scan_photo_groups(FINISHED_PHOTO_ROOT)
+        for group in catalogue["groups"]:
+            for photo in group["photos"]:
+                try:
+                    photo["revision"] = photo_file_revision(safe_photo_path(FINISHED_PHOTO_ROOT, photo["path"]))
+                except (OSError, ValueError):
+                    photo["revision"] = ""
+    published = published_photo_ids(load_publish_records())
+    tasks = get_publish_queue().payload()["tasks"] if PUBLISH_QUEUE is not None else []
+    statuses = {
+        task["video_path"]: task["status"]
+        for task in sorted(tasks, key=lambda task: task["id"])
+        if task.get("content_type") == "photo" and task["status"] in PHOTO_QUEUE_LABELS
+    }
+    for group in catalogue["groups"]:
+        status = "published" if group["id"] in published or group["status"] == "已发布" else statuses.get(group["id"], "")
+        group["queue_status"] = status
+        if status:
+            group["status"] = PHOTO_QUEUE_LABELS[status]
+    return catalogue
+
+
+def require_unlocked_photo_groups(group_ids: set[str]) -> None:
+    for task in get_publish_queue().payload()["tasks"]:
+        if (
+            task["content_type"] == "photo" and task["video_path"] in group_ids
+            and task["status"] in {"pending", "running", "needs_review"}
+        ):
+            raise ValueError(f"请先处理队列中的任务，再删除图文：{task['video_name']}")
+
+
+def delete_finished_photo_groups(group_ids: Any) -> dict[str, Any]:
+    if not isinstance(group_ids, list) or not group_ids or any(not isinstance(group_id, str) or not group_id for group_id in group_ids):
+        raise ValueError("请至少勾选一组图文")
+    selected = set(group_ids)
+    if len(selected) != len(group_ids):
+        raise ValueError("批量删除不能包含重复图文组")
+    with PHOTO_LIBRARY_LOCK:
+        require_unlocked_photo_groups(selected)
+        batch = trash_photo_groups(FINISHED_PHOTO_ROOT, group_ids)
+    return {"ok": True, "deleted_group_ids": group_ids, "trash_path": batch.relative_to(FINISHED_PHOTO_ROOT.resolve()).as_posix()}
+
+
+def delete_finished_photo(photo_path: Any, revision: Any) -> dict[str, Any]:
+    if not isinstance(photo_path, str) or not photo_path or not isinstance(revision, str) or not revision:
+        raise ValueError("缺少图片路径或版本，请刷新图文后再试")
+    with PHOTO_LIBRARY_LOCK:
+        safe_photo_path(FINISHED_PHOTO_ROOT, photo_path)
+        require_unlocked_photo_groups({photo_path.rsplit("-", 1)[0]})
+        batch = trash_single_photo(FINISHED_PHOTO_ROOT, photo_path, revision)
+    return {"ok": True, "trash_path": batch.relative_to(FINISHED_PHOTO_ROOT.resolve()).as_posix()}
+
+
+def build_photo_queue_tasks(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    require_tiktok_platform(payload.get("platform", "tiktok"))
+    entries = payload.get("tasks", [payload])
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("请至少选择一组图文")
+    if not all(isinstance(entry, dict) for entry in entries):
+        raise ValueError("图文任务格式无效")
+    for entry in entries:
+        require_tiktok_platform(entry.get("platform", "tiktok"))
+
     profile_id = str(payload.get("profile_id", "")).strip()
-    attach_product = bool(payload.get("attach_product", True))
-    raw_tasks = payload.get("tasks") or []
     if not profile_id:
         raise ValueError("请选择一个比特浏览器窗口")
-    if not isinstance(raw_tasks, list) or not raw_tasks:
-        raise ValueError("请至少选择一个视频")
-
     profiles = list_bitbrowser_profiles().get("profiles", [])
     profile = next((item for item in profiles if item.get("id") == profile_id), None)
     if not profile:
         raise ValueError("选中的比特浏览器窗口不存在")
 
-    config = load_publish_config()
+    groups = {group["id"]: group for group in scan_photo_groups(FINISHED_PHOTO_ROOT)["groups"]}
+    published = published_photo_ids(load_publish_records())
+    attach_product = bool(payload.get("attach_product", True))
+    ai_generated = bool(payload.get("ai_generated", True))
+    config = load_publish_config() if attach_product else {}
+    tasks = []
+    for index, entry in enumerate(entries, 1):
+        group_id = str(entry.get("group_id", "")).strip()
+        group = groups.get(group_id)
+        if group is None:
+            raise ValueError(f"第 {index} 组：成品图文不存在，请重新扫描资料库")
+        if group["status"] == "已发布" or group_id in published:
+            raise ValueError(f"{group['name']}：已发布的图文不能重复入队")
+        try:
+            tasks.append(build_photo_queue_task(entry, group, profile, config, attach_product, ai_generated))
+        except ValueError as exc:
+            raise ValueError(f"{group['name']}：{exc}") from exc
+    return tasks
+
+
+def build_photo_queue_task(
+    entry: dict[str, Any], group: dict[str, Any], profile: dict[str, Any], config: dict[str, Any],
+    attach_product: bool, ai_generated: bool,
+) -> dict[str, Any]:
+    photos = group["photos"]
+    if not 1 <= len(photos) <= 35:
+        raise ValueError("每组图文需包含 1 至 35 张图片")
+    if [photo["number"] for photo in photos] != list(range(1, len(photos) + 1)):
+        raise ValueError("图文图片序号须从 01 开始连续排列，不可重复")
+
+    values = [entry.get(field, "") for field in ("title", "body", "hashtags")]
+    if not all(isinstance(value, str) for value in values):
+        raise ValueError("图文标题、正文和标签必须为文本")
+    title, body, hashtags = (value.strip() for value in values)
+    if not title or not body:
+        raise ValueError("请填写图文标题和正文")
+    if re.search(r"(?<!\S)#[^\s#]+", title):
+        raise ValueError("请把话题标签填在标签栏，不要放进标题")
+    if any(not re.fullmatch(r"#[^\s#]+", tag) for tag in hashtags.split()):
+        raise ValueError("标签须以 # 开头，并使用空格分隔")
+    caption = f"{body}\n\n{' '.join(hashtags.split())}" if hashtags else body
+    if len(title.encode("utf-16-le")) // 2 > 90:
+        raise ValueError("图文标题不能超过 90 字符")
+    if len(caption.encode("utf-16-le")) // 2 > 4000:
+        raise ValueError("图文正文和标签合计不能超过 4000 字符")
+
+    profile_id = profile["id"]
+    country, product_code = group["country"], group["product_code"]
+    if country != profile.get("country"):
+        raise ValueError(f"账号国家与图文不一致：{profile.get('country') or '未识别'} / {country}")
+
+    product_id = product_short_name = ""
+    if attach_product:
+        product_id = product_id_for_account(config, product_code, country, profile)
+        if not product_id:
+            product_id = str(((config.get("product_links") or {}).get(product_code) or {}).get(country, {}).get(profile_id, ""))
+        if not product_id:
+            raise ValueError(f"商品 ID 未配置：{product_code} / {country} / {profile.get('store_name', '')}")
+        product_short_name = str(((config.get("product_short_names") or {}).get(product_code) or {}).get(country) or "")
+        if not product_short_name or len(product_short_name.encode("utf-16-le")) // 2 > 30:
+            raise ValueError(f"请配置不超过 30 字符的商品简称：{product_code} / {country}")
+    return {
+        "content_type": "photo",
+        "video_path": group["id"],
+        "video_name": group["name"],
+        "photo_paths": [photo["path"] for photo in photos],
+        "photo_title": title,
+        "caption": caption,
+        "country": country,
+        "product_code": product_code,
+        "profile_id": profile_id,
+        "profile_name": profile.get("name", ""),
+        "product_id": product_id,
+        "product_short_name": product_short_name,
+        "attach_product": attach_product,
+        "ai_generated": ai_generated,
+        "visibility": "public",
+    }
+
+
+def append_photo_publish_record(task: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    records = load_publish_records()
+    account = parse_bitbrowser_profile_name(str(task.get("profile_name") or ""))
+    record = {
+        "status": "published",
+        "content_type": "photo",
+        "platform": "tiktok",
+        "photo_group_id": task["video_path"],
+        "photo_title": task["photo_title"],
+        "photo_paths": task["photo_paths"],
+        "video_name": f"图文 · {task['video_name']}",
+        "product_code": task["product_code"],
+        "country": task["country"],
+        "profile_id": task["profile_id"],
+        "account_name": task["profile_name"],
+        "store_name": account["store_name"],
+        "account_type": account["account_type"],
+        "product_id": task["product_id"],
+        "attach_product": task["attach_product"],
+        "publish_mode": "auto",
+        "ai_generated": task["ai_generated"],
+        "visibility": task["visibility"],
+        "result_url": result.get("url", ""),
+        "published_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z"),
+    }
+    records.append(record)
+    save_publish_records(records)
+    return record
+
+
+def visible_bitbrowser_profile(profile_id: str) -> dict[str, Any]:
+    if not profile_id:
+        raise ValueError("请选择一个比特浏览器窗口")
+    profiles = list_bitbrowser_profiles().get("profiles", [])
+    profile = next((item for item in profiles if item.get("id") == profile_id), None)
+    if not profile:
+        raise ValueError("选中的比特浏览器窗口不存在")
+    return profile
+
+
+def build_queue_tasks(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    platform = payload.get("platform", "tiktok")
+    require_video_platform(platform)
+    profile_id = str(payload.get("profile_id", "")).strip()
+    attach_product = platform == "tiktok" and bool(payload.get("attach_product", True))
+    raw_tasks = payload.get("tasks") or []
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError("请至少选择一个视频")
+    for item in raw_tasks:
+        if not isinstance(item, dict):
+            raise ValueError("队列任务格式无效")
+        if item.get("platform", platform) != platform or item.get("content_type", "video") != "video":
+            raise ValueError("不支持混合平台或内容类型的视频任务")
+
+    if platform != "facebook" and (payload.get("facebook_page_key") or payload.get("facebook_page_name")):
+        raise ValueError("Facebook 公共主页不能用于其他发布平台")
+
+    profile = visible_bitbrowser_profile(profile_id)
+    profile_name = profile.get("name", "")
+    if platform in REEL_PLATFORMS and profile.get("seq"):
+        profile_name = f"#{profile['seq']} {profile_name or profile_id}"
+    config = load_publish_config() if attach_product else {}
     state = cached_state_for_client()
     videos = state.get("videos") or []
     if not state.get("scan_index", {}).get("ready"):
@@ -2408,13 +2894,11 @@ def build_queue_tasks(payload: dict[str, Any]) -> list[dict[str, Any]]:
     videos_by_path = {item["path"]: item for item in videos}
     tasks: list[dict[str, Any]] = []
     for raw_task in raw_tasks:
-        if not isinstance(raw_task, dict):
-            raise ValueError("队列任务格式无效")
         video_path = safe_video_path(str(raw_task.get("video_path", ""))).as_posix()
         video = videos_by_path.get(video_path)
         if not video:
             raise ValueError(f"成品视频不存在：{Path(video_path).name}")
-        if video.get("published"):
+        if platform in (video.get("published_platforms") or []) or (platform == "tiktok" and video.get("published")):
             raise ValueError(f"已发布视频不能重复入队：{video['name']}")
         country = str((video.get("countries") or [""])[0])
         if profile.get("country") != country:
@@ -2440,27 +2924,99 @@ def build_queue_tasks(payload: dict[str, Any]) -> list[dict[str, Any]]:
             raise ValueError(f"发布文案必须包含 5 个标签：{video['name']}")
         tasks.append(
             {
+                "platform": platform,
                 "video_path": video_path,
                 "video_name": video["name"],
                 "product_code": product_code,
                 "country": country,
                 "profile_id": profile_id,
-                "profile_name": profile.get("name", ""),
+                "profile_name": profile_name,
                 "caption": caption,
                 "product_id": product_id,
                 "product_short_name": product_short_name,
                 "attach_product": attach_product,
-                "ai_generated": bool(payload.get("ai_generated", True)),
+                "ai_generated": platform == "tiktok" and bool(payload.get("ai_generated", True)),
                 "visibility": "public",
             }
         )
     return tasks
 
 
+def _run_reel_task(task: dict[str, Any]) -> dict[str, Any]:
+    platform = task["platform"]
+    label = platform.title()
+    video_path = safe_video_path(task["video_path"])
+    if not video_path.is_file():
+        raise ValueError("视频文件不存在")
+    published = video_record_index(load_publish_records())
+    if platform in video_publish_fields(video_path, published)["published_platforms"]:
+        raise RuntimeError(f"此视频已有 {label} 发布记录，未重复提交")
+    profile = visible_bitbrowser_profile(task["profile_id"])
+    if profile.get("country") != task["country"]:
+        raise ValueError(f"比特浏览器窗口国家已变更，未提交 {label} Reel")
+    if platform == "instagram":
+        from .instagram_publisher import publish_instagram_reel as publish_reel
+    else:  # Validated by run_tiktok_publish_locked.
+        from .facebook_publisher import publish_facebook_reel as publish_reel
+    result = publish_reel(task, video_path, submit=True)
+    if not isinstance(result, dict) or result.get("published") is not True:
+        raise RuntimeError(f"{label} Reel 发布后没有返回成功状态，请先在发布窗口核对")
+    try:
+        record = {
+            "status": "published",
+            "platform": platform,
+            "content_type": "video",
+            "video_path": video_path.as_posix(),
+            "video_name": video_path.name,
+            "product_code": task["product_code"],
+            "country": task["country"],
+            "profile_id": task["profile_id"],
+            "profile_seq": profile.get("seq"),
+            "account_name": profile["name"],
+            "store_name": profile.get("store_name", ""),
+            "account_type": profile.get("account_type", ""),
+            "attach_product": False,
+            "product_id": "",
+            "publish_mode": "auto",
+            "visibility": task["visibility"],
+            "result_url": result.get("url", ""),
+            "published_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z"),
+        }
+        if platform == "instagram" and result.get("instagram_username"):
+            record["instagram_username"] = result["instagram_username"]
+        save_publish_records([*load_publish_records(), record])
+    except Exception as exc:
+        raise RuntimeError(f"{label} Reel 发布后没有返回成功状态到本地队列：写入记录失败，请先在发布窗口核对。{exc}") from exc
+    return {**result, "record": record}
+
+
 def run_tiktok_publish_locked(task: dict[str, Any]) -> dict[str, Any]:
+    platform = task.get("platform", "tiktok")
+    content_type = task.get("content_type", "video")
+    if content_type == "photo":
+        require_tiktok_platform(platform)
+    elif content_type == "video":
+        require_video_platform(platform)
+    else:
+        raise ValueError("不支持的发布内容类型")
     if not PUBLISH_LOCK.acquire(blocking=False):
         raise RuntimeError("另一个发布任务正在执行")
     try:
+        if platform in REEL_PLATFORMS:
+            return _run_reel_task(task)
+        if content_type == "photo":
+            from .photo_publisher import publish_tiktok_photo
+
+            if task["video_path"] in published_photo_ids(load_publish_records()):
+                raise RuntimeError("此图文已有发布记录，未重复提交")
+            result = publish_tiktok_photo(task, FINISHED_PHOTO_ROOT)
+            if not result.get("published"):
+                raise RuntimeError("图文发布后没有返回成功状态，请人工核对")
+            try:
+                record = append_photo_publish_record(task, result)
+            except Exception as exc:
+                raise RuntimeError(f"图文发布后没有返回成功状态到本地队列：已点击 Post，但写入本地记录失败，请人工核对。{exc}") from exc
+            return {**result, "record": record}
         return publish_tiktok_video(
             str(task.get("profile_id", "")),
             str(task.get("video_path", "")),
@@ -2514,6 +3070,22 @@ APP_HEADER_HTML = r"""<div class="appHeaderActions">
     </div>"""
 
 APP_HEADER_STYLE = r"""<style>
+    .finishedManagerHeader {
+      min-height:72px;
+      display:flex;
+      align-items:center;
+      justify-content:space-between;
+      gap:18px;
+      padding:0 22px;
+      background:rgba(255,253,247,.86);
+      border-bottom:1px solid var(--line);
+      backdrop-filter:blur(14px);
+      position:sticky;
+      top:0;
+      z-index:5;
+    }
+    .finishedManagerHeader h1 { margin:0; font-size:24px; font-weight:820; line-height:1; }
+    .finishedManagerHeader .sub { color:var(--muted); font-size:12px; margin-top:7px; text-transform:uppercase; }
     .appHeaderActions {
       display:flex;
       align-items:center;
@@ -2543,8 +3115,26 @@ APP_HEADER_STYLE = r"""<style>
     .appHeaderActions .appHeaderControl:hover { background:var(--accent, #d9ff63); }
     .appHeaderActions .appHeaderBadge { font-size:11px; cursor:default; }
     .appHeaderActions a.appHeaderBadge { cursor:pointer; }
+    .finishedContentNav { display:flex; flex-wrap:wrap; gap:8px; padding:12px 14px 0; }
+    .finishedContentNav a {
+      display:inline-flex;
+      align-items:center;
+      min-height:42px;
+      padding:8px 16px;
+      border:1px solid var(--line, #151515);
+      border-radius:8px;
+      background:var(--surface, #fffdf7);
+      color:var(--ink, #101010);
+      font-size:14px;
+      font-weight:800;
+      text-decoration:none;
+    }
+    .finishedContentNav a:hover, .finishedContentNav a[aria-current="page"] {
+      border-color:var(--accent, #d9ff63);
+      box-shadow:inset 0 -3px var(--accent, #d9ff63);
+    }
     @media (max-width:760px) {
-      header { align-items:flex-start; flex-direction:column; padding:12px; }
+      header, .finishedManagerHeader { align-items:flex-start; flex-direction:column; padding:12px; }
       .appHeaderActions { width:100%; justify-content:flex-start; }
     }
   </style>"""
@@ -2570,6 +3160,7 @@ APP_HEADER_SCRIPT = r"""<script>
     async function refreshCurrentPage() {
       const loaders = {
         '/': 'loadState',
+        '/photos': 'loadPhotos',
         '/product-id': 'loadRows',
         '/Daily-KPIs': 'loadKpis',
         '/daily-kpis': 'loadKpis',
@@ -2634,22 +3225,6 @@ HTML = r"""<!doctype html>
       letter-spacing:0;
       -webkit-font-smoothing:antialiased;
     }
-    header {
-      min-height:72px;
-      display:flex;
-      align-items:center;
-      justify-content:space-between;
-      gap:18px;
-      padding:0 22px;
-      background:rgba(255,253,247,.86);
-      border-bottom:1px solid var(--line);
-      backdrop-filter:blur(14px);
-      position:sticky;
-      top:0;
-      z-index:5;
-    }
-    h1 { margin:0; font-size:24px; font-weight:820; line-height:1; }
-    .sub { color:var(--muted); font-size:12px; margin-top:7px; text-transform:uppercase; }
     main {
       height:calc(100vh - 72px);
       padding:14px;
@@ -2717,6 +3292,12 @@ HTML = r"""<!doctype html>
     button.danger { color:var(--red); }
     .filters { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px; }
     .filters .wide { grid-column:1 / -1; }
+    .platformBar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:10px 14px 0; font-size:12px; font-weight:780; }
+    .platformBar button { padding:6px 12px; }
+    body .platformBar button[aria-pressed="true"] { border-color:var(--accent); box-shadow:inset 0 -3px var(--accent); }
+    .publishBox [hidden] { display:none !important; }
+    .publishBox button:disabled { opacity:.6; cursor:not-allowed; }
+    .statusFilterLabel { font-size:11px; margin-bottom:4px; color:var(--muted); }
     .statusFilters { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-bottom:10px; }
     .statusFilters button { width:100%; }
     .statusFilters button.active { background:var(--ink); color:#fff; box-shadow:4px 4px 0 var(--accent); }
@@ -2819,7 +3400,7 @@ HTML = r"""<!doctype html>
       font-weight:760;
     }
     .selectionBar.emptySelection { color:var(--muted); font-weight:600; }
-    video { width:100%; aspect-ratio:9/12; display:block; background:#111; object-fit:cover; }
+    video { width:100%; aspect-ratio:9/16; display:block; background:#111; object-fit:contain; }
     .videoInfo { padding:9px; }
     .videoTitleRow { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:start; }
     .videoTitle { font-size:13px; font-weight:820; line-height:1.35; overflow-wrap:anywhere; }
@@ -2851,7 +3432,7 @@ HTML = r"""<!doctype html>
     }
     .publishActions {
       display:grid;
-      grid-template-columns:minmax(0,1fr) auto auto auto auto;
+      grid-template-columns:minmax(0,1fr) auto;
       gap:8px;
       align-items:end;
       margin-top:8px;
@@ -2919,6 +3500,8 @@ HTML = r"""<!doctype html>
       margin-bottom:8px;
     }
     .itemList { display:flex; flex-direction:column; gap:7px; }
+    .captionActions { display:flex; flex-direction:column; gap:6px; }
+    .titleTagItem.selectedCaption { outline:2px solid var(--blue); outline-offset:-2px; }
     .copyItem {
       display:grid;
       grid-template-columns:1fr auto;
@@ -2962,7 +3545,6 @@ HTML = r"""<!doctype html>
       section.library { grid-column:1 / -1; min-height:520px; }
     }
     @media (max-width:760px) {
-      header { align-items:flex-start; flex-direction:column; padding:12px; }
       main { grid-template-columns:1fr; padding:10px; }
       section.library { grid-column:auto; }
       .filters { grid-template-columns:1fr; }
@@ -2973,13 +3555,23 @@ HTML = r"""<!doctype html>
   </style>
 </head>
 <body>
-  <header>
+  <header class="finishedManagerHeader">
     <div>
       <h1>成品管理</h1>
-      <div class="sub">Finished videos · Titles · Hashtags · Local archive</div>
+      <div class="sub">成品视频 · 成品图文 · 本地归档</div>
     </div>
     <!-- APP_HEADER_ACTIONS -->
   </header>
+  <nav class="finishedContentNav" aria-label="成品类型">
+    <a href="/" aria-current="page">成品视频</a>
+    <a href="/photos">成品图文</a>
+  </nav>
+  <div class="platformBar" role="group" aria-label="发布平台">
+    <span>发布到：</span>
+    <button data-platform="tiktok" aria-pressed="true" onclick="setPublishPlatform(this.dataset.platform)">TikTok</button>
+    <button data-platform="facebook" aria-pressed="false" onclick="setPublishPlatform(this.dataset.platform)">Facebook</button>
+    <button data-platform="instagram" aria-pressed="false" onclick="setPublishPlatform(this.dataset.platform)">Instagram</button>
+  </div>
   <main>
     <section>
       <div class="panelHead"><h2>产品与筛选</h2></div>
@@ -2994,7 +3586,8 @@ HTML = r"""<!doctype html>
             <select id="country" onchange="onCountryFilterChange()"></select>
           </div>
         </div>
-        <div class="statusFilters" aria-label="发布状态筛选">
+        <div id="statusFilterLabel" class="statusFilterLabel">TikTok 发布状态</div>
+        <div class="statusFilters" role="group" aria-labelledby="statusFilterLabel">
           <button id="statusAll" class="active" onclick="setPublishStatusFilter('all')">全部</button>
           <button id="statusUnpublished" onclick="setPublishStatusFilter('unpublished')">未发布</button>
           <button id="statusPublished" onclick="setPublishStatusFilter('published')">已发布</button>
@@ -3019,40 +3612,48 @@ HTML = r"""<!doctype html>
     </section>
     <section class="library">
       <div class="panelHead">
-        <h2>标题与标签</h2>
+        <h2>发布设置</h2>
       </div>
       <div class="publishBox">
-        <label>比特浏览器窗口</label>
-        <select id="bitProfile" onchange="onBitProfileChange()"></select>
-        <div id="productIdLine" class="publishMeta">请选择视频和 TikTok 账号窗口后显示商品 ID。</div>
-        <div class="settingsRow">
-          <label class="optionRow">
-            <span>挂载商品链接</span>
-            <input id="attachProduct" type="checkbox" checked onchange="renderPublishContext()" />
-          </label>
-          <label class="optionRow">
-            <span>标注为 AI 生成内容</span>
-            <input id="aiGenerated" type="checkbox" checked />
-          </label>
-          <div class="visibilityInline"><strong>可见性</strong>：所有人</div>
+        <label for="bitProfile">比特浏览器窗口</label>
+        <select id="bitProfile" onchange="onBitProfileChange()"><option value="">选择一个比特浏览器窗口</option></select>
+        <div id="tiktokSettings">
+          <div id="productIdLine" class="publishMeta">请选择视频和 TikTok 账号窗口后显示商品 ID。</div>
+          <div class="settingsRow">
+            <label class="optionRow">
+              <span>挂载商品链接</span>
+              <input id="attachProduct" type="checkbox" checked onchange="renderPublishContext()" />
+            </label>
+            <label class="optionRow">
+              <span>标注为 AI 生成内容</span>
+              <input id="aiGenerated" type="checkbox" checked />
+            </label>
+            <div class="visibilityInline"><strong>可见性</strong>：所有人</div>
+          </div>
         </div>
+        <div id="metaSummary" class="publishMeta" aria-live="polite" hidden></div>
         <div class="publishActions">
-          <button onclick="loadBitProfiles()">刷新窗口</button>
-          <button class="primary" onclick="enqueueSelected()">加入队列</button>
+          <button id="refreshProfiles" onclick="loadBitProfiles()">刷新窗口</button>
+          <button id="enqueueButton" class="primary" onclick="enqueueSelected()">加入 TikTok 队列</button>
         </div>
-        <div id="publishStatus" class="statusLine">加入队列时会从当前产品/国家标题库随机选择一条文案。</div>
+        <div id="captionSelection" class="publishMeta" aria-live="polite"></div>
+        <div id="publishStatus" class="statusLine">可在下方选用标题与标签；不选时按产品/国家随机分配。</div>
       </div>
       <div id="libraryPanel" class="panelBody"></div>
     </section>
   </main>
   <script>
     const PAGE_SIZE = 24;
+    const PLATFORM_NAMES = {tiktok:'TikTok', facebook:'Facebook', instagram:'Instagram'};
+    let publishPlatform = 'tiktok';
+    let platformRevision = 0;
     let state = null;
     let selectedProduct = '';
     let selectedVideo = '';
     let selectedVideoOrder = [];
     let bitProfiles = [];
     let captionPool = [];
+    let selectedCaption = null;
     let publishStatusFilter = 'all';
     let queuedVideoPaths = new Set();
     let currentPage = 1;
@@ -3072,9 +3673,42 @@ HTML = r"""<!doctype html>
       selectedVideoOrder = selectedVideoOrder.filter(id => availableIds.has(id));
       renderProductOptions();
       renderCountryOptions();
+      renderPlatformSettings();
       render();
       loadQueueSummary().catch(() => {});
-      loadBitProfiles().catch(err => setPublishStatus(`比特浏览器窗口读取失败: ${err.message}`, 'error'));
+      loadBitProfiles();
+    }
+
+    function setPublishPlatform(platform) {
+      if (platform === publishPlatform || !Object.hasOwn(PLATFORM_NAMES, platform)) return;
+      publishPlatform = platform;
+      platformRevision += 1;
+      currentPage = 1;
+      selectedVideoOrder = [];
+      selectedVideo = null; // Cleared explicitly, rather than auto-previewing the first result.
+      document.getElementById('bitProfile').value = '';
+      setPublishStatus('');
+      renderPlatformSettings();
+      render();
+      if (state) loadBitProfiles();
+    }
+
+    function renderPlatformSettings() {
+      const tiktok = publishPlatform === 'tiktok';
+      const name = PLATFORM_NAMES[publishPlatform];
+      document.getElementById('statusFilterLabel').textContent = name + ' 发布状态';
+      document.querySelectorAll('.platformBar [data-platform]').forEach(button =>
+        button.setAttribute('aria-pressed', String(button.dataset.platform === publishPlatform)));
+      document.getElementById('tiktokSettings').hidden = !tiktok;
+      document.getElementById('metaSummary').hidden = tiktok;
+      const enqueue = document.getElementById('enqueueButton');
+      enqueue.textContent = `加入 ${name} 队列`;
+      enqueue.disabled = !tiktok;
+    }
+
+    function isPublishedOnPlatform(video) {
+      return video.published_platforms?.includes(publishPlatform)
+        ?? (publishPlatform === 'tiktok' && !!video.published);
     }
 
     function renderProductOptions() {
@@ -3106,16 +3740,29 @@ HTML = r"""<!doctype html>
     }
 
     async function loadBitProfiles() {
+      const revision = platformRevision;
       const select = document.getElementById('bitProfile');
       const current = select.value;
       select.innerHTML = '<option value="">读取中...</option>';
-      const res = await fetch('/api/bitbrowser/profiles');
-      const payload = await res.json();
-      if (!res.ok || payload.error) throw new Error(payload.error || '读取失败');
+      if (publishPlatform !== 'tiktok') renderPublishContext();
+      let payload;
+      try {
+        const res = await fetch('/api/bitbrowser/profiles');
+        payload = await res.json();
+        if (!res.ok || payload.error) throw new Error(payload.error || '读取失败');
+      } catch (err) {
+        if (revision === platformRevision) {
+          select.innerHTML = '<option value="">窗口读取失败，请刷新窗口</option>';
+          bitProfiles = [];
+          if (state) onBitProfileChange();
+          setPublishStatus(`比特浏览器窗口读取失败: ${err.message}`, 'error');
+        }
+        return;
+      }
+      if (revision !== platformRevision) return;
       bitProfiles = payload.profiles || [];
-      select.innerHTML = '<option value="">选择一个 TikTok 账号窗口</option>' + bitProfiles.map(profile => {
-        const label = [profile.seq ? `#${profile.seq}` : '', profile.name || profile.code || profile.id].filter(Boolean).join(' ');
-        return `<option value="${escapeAttr(profile.id)}">${escapeHtml(label)}</option>`;
+      select.innerHTML = '<option value="">选择一个比特浏览器窗口</option>' + bitProfiles.map(profile => {
+        return `<option value="${escapeAttr(profile.id)}">${escapeHtml(profileLabel(profile))}</option>`;
       }).join('');
       if (bitProfiles.some(profile => profile.id === current)) select.value = current;
       onBitProfileChange();
@@ -3123,19 +3770,19 @@ HTML = r"""<!doctype html>
     }
 
     function onBitProfileChange() {
+      if (publishPlatform !== 'tiktok') setPublishStatus('');
       renderLibrary();
+      renderCaptionSelection();
       renderPublishContext();
+    }
+
+    function profileLabel(profile) {
+      return [profile.seq ? `#${profile.seq}` : '', profile.name || profile.code || profile.id].filter(Boolean).join(' ');
     }
 
     function filteredVideos() {
       const country = document.getElementById('country').value;
-      let videos = state.videos.filter(v => {
-        if (selectedProduct && v.product_key !== selectedProduct) return false;
-        if (country && !v.countries.includes(country)) return false;
-        if (publishStatusFilter === 'published' && !v.published) return false;
-        if (publishStatusFilter === 'unpublished' && v.published) return false;
-        return true;
-      });
+      const videos = state.videos.filter(v => videoMatchesProductCardFilter(v, selectedProduct, country));
       videos.sort((a,b) => b.modified.localeCompare(a.modified));
       return videos;
     }
@@ -3153,13 +3800,13 @@ HTML = r"""<!doctype html>
       document.getElementById('resultCount').textContent =
         `${allVideos.length} 个结果 · 第 ${currentPage}/${pageCount} 页`;
 
-      if (!selectedVideo && pageVideos.length) selectedVideo = pageVideos[0].id;
-      if (!pageVideos.some(v => v.id === selectedVideo) && pageVideos.length) selectedVideo = pageVideos[0].id;
+      if (selectedVideo !== null && !pageVideos.some(v => v.id === selectedVideo)) selectedVideo = pageVideos[0]?.id || '';
       renderProductCards();
       renderVideos(pageVideos);
       renderPager(pageCount);
       renderSelectionBar();
       renderLibrary();
+      renderCaptionSelection();
       renderPublishContext();
     }
 
@@ -3205,10 +3852,10 @@ HTML = r"""<!doctype html>
     }
 
     function videoMatchesProductCardFilter(video, productKey, country) {
-      if (video.product_key !== productKey) return false;
+      if (productKey && video.product_key !== productKey) return false;
       if (country && !video.countries.includes(country)) return false;
-      if (publishStatusFilter === 'published' && !video.published) return false;
-      if (publishStatusFilter === 'unpublished' && video.published) return false;
+      if (publishStatusFilter === 'published' && !isPublishedOnPlatform(video)) return false;
+      if (publishStatusFilter === 'unpublished' && isPublishedOnPlatform(video)) return false;
       return true;
     }
 
@@ -3252,10 +3899,13 @@ HTML = r"""<!doctype html>
         host.innerHTML = '<div class="empty">当前筛选下没有成品视频。</div>';
         return;
       }
-      host.innerHTML = videos.map(v => `
-        <div class="videoCard ${v.id === selectedVideo ? 'active' : ''} ${v.published ? 'published' : ''} ${selectedVideoOrder.includes(v.id) ? 'selectedForQueue' : ''}" data-video-id="${escapeAttr(v.id)}" onclick="selectVideo('${escapeAttr(v.id)}')">
-          ${v.published ? '<div class="publishedFlag">已发布</div>' : ''}
-          ${queuedVideoPaths.has(v.path) ? '<div class="queueFlag">队列中</div>' : ''}
+      const name = PLATFORM_NAMES[publishPlatform];
+      host.innerHTML = videos.map(v => {
+        const published = isPublishedOnPlatform(v);
+        return `
+        <div class="videoCard ${v.id === selectedVideo ? 'active' : ''} ${published ? 'published' : ''} ${selectedVideoOrder.includes(v.id) ? 'selectedForQueue' : ''}" data-video-id="${escapeAttr(v.id)}" onclick="selectVideo('${escapeAttr(v.id)}')">
+          ${published ? `<div class="publishedFlag">${name} 已发布</div>` : ''}
+          ${isQueuedOnPlatform(v) ? `<div class="queueFlag">${name} 队列中</div>` : ''}
           <video src="${escapeAttr(v.video_url)}" poster="${escapeAttr(v.thumbnail_url)}" preload="none" muted controls></video>
             <div class="videoInfo">
               <div class="videoTitleRow">
@@ -3267,12 +3917,12 @@ HTML = r"""<!doctype html>
               ${v.mode ? `<span class="chip blue">${escapeHtml(v.mode)}</span>` : ''}
               ${v.date ? `<span class="chip">${escapeHtml(v.date)}</span>` : ''}
               <span class="chip">${escapeHtml(v.size_mb + ' MB')}</span>
-              <span class="chip ${v.published ? 'teal' : ''}">${v.published ? '已发布' : '未发布'}</span>
+              <span class="chip ${published ? 'teal' : ''}">${name} ${published ? '已发布' : '未发布'}</span>
               <button class="chipButton danger" onclick="deleteVideo(event, '${escapeAttr(v.id)}')">删除</button>
             </div>
           </div>
         </div>
-      `).join('');
+      `; }).join('');
     }
 
     function selectedQueueVideos() {
@@ -3280,11 +3930,14 @@ HTML = r"""<!doctype html>
     }
 
     function refreshQueueSelectionUi() {
+      const focusFirst = selectedVideo === null && selectedVideoOrder.length > 0;
+      if (focusFirst) selectedVideo = selectedVideoOrder[0];
       document.querySelectorAll('#videoGrid .videoCard[data-video-id]').forEach(card => {
         const orderIndex = selectedVideoOrder.indexOf(card.dataset.videoId);
         const control = card.querySelector('.videoSelectControl');
         const checkbox = control?.querySelector('input[type="checkbox"]');
         let orderFlag = control?.querySelector('.orderFlag');
+        if (focusFirst) card.classList.toggle('active', card.dataset.videoId === selectedVideo);
         card.classList.toggle('selectedForQueue', orderIndex >= 0);
         if (checkbox) checkbox.checked = orderIndex >= 0;
         if (orderIndex < 0) {
@@ -3298,6 +3951,10 @@ HTML = r"""<!doctype html>
         }
         orderFlag.textContent = String(orderIndex + 1);
       });
+      if (focusFirst) {
+        renderLibrary();
+        renderCaptionSelection();
+      }
       renderSelectionBar();
       renderPublishContext();
     }
@@ -3330,20 +3987,21 @@ HTML = r"""<!doctype html>
       const selected = selectedQueueVideos();
       if (!selected.length) {
         host.className = 'selectionBar emptySelection';
-        host.innerHTML = '勾选视频后可加入队列或批量删除。';
+        host.textContent = '勾选视频后可加入队列或批量删除。';
         return;
       }
       host.className = 'selectionBar';
-      host.innerHTML = `<span>已选 ${selected.length} 个。加入队列会按卡片右上角编号执行，批量删除会删除这些视频文件。</span><button onclick="clearQueueSelection()">清空选择</button>`;
+      host.innerHTML = `<span>已选 ${selected.length} 个。加入队列会按卡片编号执行。批量删除会移除本地视频文件，影响所有平台。</span><button onclick="clearQueueSelection()">清空选择</button>`;
     }
 
     function renderLibrary() {
       const selected = state.videos.find(v => v.id === selectedVideo);
-      const productKey = selectedProduct || (selected ? selected.product_key : '');
+      const productKey = selectedProduct || selected?.product_key || selectedCaption?.productKey;
       const product = state.products.find(p => p.key === productKey);
       const host = document.getElementById('libraryPanel');
       if (!product) {
         captionPool = [];
+        selectedCaption = null;
         host.innerHTML = '<div class="empty">请选择一个产品。</div>';
         return;
       }
@@ -3352,22 +4010,28 @@ HTML = r"""<!doctype html>
       let html = '';
       if (!library) {
         captionPool = [];
+        selectedCaption = null;
         host.innerHTML = '<div class="empty">这个产品还没有匹配到标题库 Markdown。</div>';
         return;
       }
       if (!groups.length) {
         captionPool = [];
-        host.innerHTML = '<div class="empty">标题库缺少国家分组。请使用 “## 国家：英国 (UK)” 这类格式。</div>';
+        selectedCaption = null;
+        host.innerHTML = '<div class="empty">当前产品、国家和窗口没有匹配的标题与标签。</div>';
         return;
       }
       captionPool = groups.flatMap(group => group.items || []).map(copyValue).filter(Boolean);
+      if (selectedCaption && (selectedCaption.productKey !== product.key || !groups.some(group =>
+        group.code === selectedCaption.country && group.items.some(item => copyValue(item) === selectedCaption.text)))) {
+        selectedCaption = null;
+      }
       html += groups.map(group => `
         <div class="libraryBlock">
           <div class="libraryTitle">
             <h2>${escapeHtml(group.label)}</h2>
             <span class="muted">${group.items.length} 条</span>
           </div>
-          ${renderTitleTagList(group.items)}
+          ${renderTitleTagList(group.items, product.key, group.code)}
         </div>
       `).join('');
       host.innerHTML = html;
@@ -3377,39 +4041,66 @@ HTML = r"""<!doctype html>
       const byCountry = library.by_country || {};
       const countryCodes = Object.keys(byCountry);
       if (!countryCodes.length) return [];
-      const profile = selectedProfileItem();
-      const profileCodes = profile && profile.country && byCountry[profile.country] ? [profile.country] : [];
-      const selectedCodes = selected && selected.countries && selected.countries.length
-        ? selected.countries.filter(code => byCountry[code])
-        : [];
-      const productCodes = product.countries.filter(code => byCountry[code]);
-      const visibleCodes = profileCodes.length ? profileCodes : (selectedCodes.length ? selectedCodes : productCodes);
-      const codes = visibleCodes.length ? visibleCodes : countryCodes;
+      const countryFilter = document.getElementById('country').value;
+      const videoCountries = selected?.countries || [];
+      const windowCountry = selectedProfileItem()?.country;
+      const knownWindowCountry = /^[A-Z]{2}$/.test(windowCountry || '');
+      const codes = countryCodes.filter(code =>
+        (!countryFilter || code === countryFilter) &&
+        (!videoCountries.length || videoCountries.includes(code)) &&
+        (!knownWindowCountry || code === windowCountry) &&
+        (!product.countries.length || product.countries.includes(code)));
       return codes.map(code => ({
+        code,
         label: countryName(code),
         items: byCountry[code].items || [],
       }));
     }
 
-    function renderTitleTagList(items) {
+    function renderTitleTagList(items, productKey, country) {
       if (!items.length) return '<div class="empty">暂无标题标签。</div>';
       return `
         <div class="itemList">
-          ${items.map(item => `
-            <div class="copyItem titleTagItem">
+          ${items.map(item => {
+            const chosen = !!(selectedCaption && selectedCaption.productKey === productKey
+              && selectedCaption.country === country && selectedCaption.text === copyValue(item));
+            return `
+            <div class="copyItem titleTagItem ${chosen ? 'selectedCaption' : ''}">
               <div>
                 <div class="copyText">${escapeHtml(copyValue(item))}</div>
                 ${item.translation ? `<div class="smallPath">${escapeHtml(item.translation)}</div>` : ''}
               </div>
-              <button data-copy="${escapeAttr(copyValue(item))}" onclick="copyText(this.dataset.copy)">复制</button>
+              <div class="captionActions">
+                <button data-caption="${escapeAttr(copyValue(item))}" data-product="${escapeAttr(productKey)}" data-country="${escapeAttr(country)}" aria-pressed="${chosen}" onclick="selectCaption(this.dataset.product, this.dataset.country, this.dataset.caption)">${chosen ? '已选用' : '选用'}</button>
+                <button data-copy="${escapeAttr(copyValue(item))}" onclick="copyText(this.dataset.copy)">复制</button>
+              </div>
             </div>
-          `).join('')}
+          `; }).join('')}
         </div>
       `;
     }
 
     function copyValue(item) {
       return item.full_text || [item.text, ...((item.tags || []).filter(Boolean))].join(' ');
+    }
+
+    function selectCaption(productKey, country, text) {
+      selectedCaption = {productKey, country, text};
+      renderLibrary();
+      renderCaptionSelection();
+    }
+
+    function clearCaptionSelection() {
+      selectedCaption = null;
+      renderLibrary();
+      renderCaptionSelection();
+    }
+
+    function renderCaptionSelection() {
+      const host = document.getElementById('captionSelection');
+      host.innerHTML = selectedCaption
+        ? `<strong>已选标题与标签</strong>（本批视频共用，可跨平台沿用）：<div class="copyText">${escapeHtml(selectedCaption.text)}</div><button onclick="clearCaptionSelection()">恢复随机</button>`
+        : '三个平台共用标题与标签。未指定时按视频的产品和国家随机分配，也可在下方“选用”。';
     }
 
     function selectedVideoItem() {
@@ -3445,6 +4136,15 @@ HTML = r"""<!doctype html>
 
     function renderPublishContext() {
       if (!state) return;
+      if (publishPlatform !== 'tiktok') {
+        const profile = selectedProfileItem();
+        document.getElementById('enqueueButton').disabled = !profile || !selectedVideoOrder.length;
+        const detail = publishPlatform === 'instagram' ? '仅发布到 Instagram，不同步到 Facebook' : '公开可见';
+        const target = profile ? `发布窗口：${profileLabel(profile)} · ${detail}` : '请选择比特浏览器窗口。';
+        document.getElementById('metaSummary').textContent =
+          `${PLATFORM_NAMES[publishPlatform]} Reel · 已选 ${selectedVideoOrder.length} 个视频 · ${target}`;
+        return;
+      }
       const host = document.getElementById('productIdLine');
       const video = selectedVideoItem();
       const profileId = document.getElementById('bitProfile').value;
@@ -3459,13 +4159,13 @@ HTML = r"""<!doctype html>
         }
         const invalid = batchVideos.filter(item => {
           const country = (item.countries || [])[0] || '';
-          return item.published
+          return isPublishedOnPlatform(item) || isQueuedOnPlatform(item)
             || country !== profile.country
             || (attachProduct && (!productIdFor(item, profileId) || !productShortNameFor(item)));
         });
         host.className = `publishMeta ${invalid.length ? 'warn' : ''}`;
         const validationText = invalid.length
-          ? `${invalid.length} 个视频的国家${attachProduct ? '或商品映射' : ''}不完整`
+          ? `${invalid.length} 个视频已发布、已在队列，或国家${attachProduct ? '、商品映射' : ''}不匹配`
           : `可以加入队列（${attachProduct ? '挂载商品链接' : '不挂商品链接'}）`;
         host.innerHTML = `<strong>批量任务</strong>：${batchVideos.length} 个视频<br><strong>窗口</strong>：${escapeHtml(profile.name)}<br><strong>校验</strong>：${validationText}<br><strong>间隔</strong>：每个任务完成后 10 秒`;
         return;
@@ -3584,6 +4284,19 @@ HTML = r"""<!doctype html>
       return pool[Math.floor(Math.random() * pool.length)];
     }
 
+    function captionForVideo(video, profile) {
+      if (!selectedCaption) return randomCaptionForVideo(video, profile);
+      if (selectedCaption.productKey !== video.product_key || selectedCaption.country !== profile.country
+          || !captionPoolForVideo(video, profile).includes(selectedCaption.text)) {
+        throw new Error(`所选标题与标签不适用于：${video.name}。请按产品/国家分批入队，或恢复随机。`);
+      }
+      return selectedCaption.text;
+    }
+
+    function isQueuedOnPlatform(video) {
+      return queuedVideoPaths.has(`${publishPlatform}:${video.path}`);
+    }
+
     async function loadQueueSummary() {
       const res = await fetch('/api/queue');
       const payload = await res.json();
@@ -3591,35 +4304,43 @@ HTML = r"""<!doctype html>
       const waiting = Number((payload.counts || {}).pending || 0);
       const running = Number((payload.counts || {}).running || 0);
       queuedVideoPaths = new Set((payload.tasks || [])
-        .filter(task => task.status === 'pending' || task.status === 'running')
-        .map(task => task.video_path)
-        .filter(Boolean));
+        .filter(task => (task.content_type || 'video') === 'video' && task.video_path &&
+          (task.status === 'pending' || task.status === 'running'))
+        .map(task => `${task.platform || 'tiktok'}:${task.video_path}`));
       document.getElementById('queueBadge').textContent = `发布队列 ${waiting + running}`;
       if (state) render();
     }
 
     async function enqueueSelected() {
+      const tiktok = publishPlatform === 'tiktok';
+      const name = PLATFORM_NAMES[publishPlatform];
+      const revision = platformRevision;
       const videos = selectedQueueVideos();
       const profileId = document.getElementById('bitProfile').value;
+      const sameTarget = () => revision === platformRevision && (tiktok || selectedProfileItem()?.id === profileId);
       const profile = selectedProfileItem();
-      const attachProduct = document.getElementById('attachProduct').checked;
+      const attachProduct = tiktok && document.getElementById('attachProduct').checked;
       if (!videos.length) return setPublishStatus('请勾选至少一个未发布视频。', 'error');
       if (!profileId || !profile) return setPublishStatus('请选择一个比特浏览器窗口。', 'error');
 
       const tasks = [];
       for (const video of videos) {
         const country = (video.countries || [])[0] || '';
-        if (video.published) return setPublishStatus(`已发布视频不能入队：${video.name}`, 'error');
+        if (isPublishedOnPlatform(video)) return setPublishStatus(`${name} 已发布，不能重复入队：${video.name}`, 'error');
+        if (isQueuedOnPlatform(video)) return setPublishStatus(`已在 ${name} 队列中：${video.name}`, 'error');
         if (country !== profile.country) return setPublishStatus(`账号国家与视频不匹配：${profile.country} / ${country}`, 'error');
         if (attachProduct && !productIdFor(video, profileId)) return setPublishStatus(`商品 ID 未配置：${video.product_code} / ${country}`, 'error');
         if (attachProduct && !productShortNameFor(video)) return setPublishStatus(`商品简称未配置：${video.product_code} / ${country}`, 'error');
         let caption = '';
-        try { caption = randomCaptionForVideo(video, profile); }
+        try { caption = captionForVideo(video, profile); }
         catch (err) { return setPublishStatus(err.message, 'error'); }
         tasks.push({video_path: video.path, caption});
       }
 
-      if (!window.confirm(`按当前顺序加入 ${tasks.length} 个自动发布任务？\n账号：${profile.name}\n商品链接：${attachProduct ? '挂载' : '不挂载'}\n任务间隔：10 秒\n\n加入后处于待执行状态，不会立即发布。`)) return;
+      const destination = tiktok
+        ? `TikTok 账号：${profile.name}\n商品链接：${attachProduct ? '挂载' : '不挂载'}`
+        : `${name} Reel\n比特浏览器窗口：${profileLabel(profile)}\n${publishPlatform === 'instagram' ? '不同步到 Facebook' : '可见性：公开'}`;
+      if (!window.confirm(`按当前顺序加入队列？\n${tasks.length} 个视频 → ${destination}\n标题与标签：${selectedCaption ? '本批共用所选文案\n' + selectedCaption.text : '按各视频产品/国家随机分配'}\n任务间隔：10 秒\n\n加入后处于待执行状态，不会立即发布。`)) return;
       setPublishStatus(`正在加入 ${tasks.length} 个队列任务...`, '');
       const controller = new AbortController();
       const timeout = window.setTimeout(() => controller.abort(), 45000);
@@ -3629,21 +4350,26 @@ HTML = r"""<!doctype html>
           headers:{'Content-Type':'application/json'},
           signal:controller.signal,
           body:JSON.stringify({
+            platform:publishPlatform,
             profile_id:profileId,
             tasks,
             attach_product:attachProduct,
-            ai_generated:document.getElementById('aiGenerated').checked,
+            ...(tiktok && {ai_generated:document.getElementById('aiGenerated').checked}),
           }),
         });
         const payload = await res.json();
+        if (!sameTarget()) {
+          if (res.ok && !payload.error) await loadQueueSummary();
+          return;
+        }
         if (!res.ok || payload.error) return setPublishStatus(payload.error || '加入队列失败', 'error');
         selectedVideoOrder = [];
         render();
         await loadQueueSummary();
-        setPublishStatus(`已加入 ${tasks.length} 个待执行任务。请前往发布队列选择“可视执行”或“后台执行”。`, 'ok');
+        if (sameTarget()) setPublishStatus(`已加入 ${tasks.length} 个 ${name} 待执行任务。请前往发布队列选择“可视执行”或“后台执行”。`, 'ok');
       } catch (err) {
         const message = err?.name === 'AbortError' ? '加入队列超时，请检查 Docker 数据目录和 BitBrowser。' : `加入队列失败：${err.message || err}`;
-        setPublishStatus(message, 'error');
+        if (sameTarget()) setPublishStatus(message, 'error');
       } finally {
         window.clearTimeout(timeout);
       }
@@ -3785,7 +4511,7 @@ DAILY_KPI_HTML = r"""<!doctype html>
       <div class="sectionHead"><h2>发布明细</h2><span id="recordCount" class="muted"></span></div>
       <div class="tableWrap">
         <table>
-          <thead><tr><th>#</th><th>时间</th><th>账号</th><th>方式</th><th>产品/国家</th><th>商品 ID</th><th>视频文件</th><th>操作</th></tr></thead>
+          <thead><tr><th>#</th><th>时间</th><th>账号</th><th>方式</th><th>产品/国家</th><th>商品 ID</th><th>成品</th><th>操作</th></tr></thead>
           <tbody id="recordRows"></tbody>
         </table>
       </div>
@@ -3870,7 +4596,7 @@ DAILY_KPI_HTML = r"""<!doctype html>
     }
 
     async function deleteRecord(recordIndex) {
-      if (!confirm('确认删除这条发布记录？这不会删除视频文件。')) return;
+      if (!confirm('确认删除这条发布记录？这不会删除成品文件。')) return;
       const res = await fetch('/api/records/delete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({index:recordIndex})});
       const body = await res.json();
       if (!res.ok || body.error) return setStatus(body.error || '删除失败', true);
@@ -4268,6 +4994,7 @@ QUEUE_HTML = r"""<!doctype html>
     .toolbar { min-height:54px; padding:9px 12px; display:flex; align-items:center; justify-content:space-between; gap:12px; border-bottom:1px solid var(--line); background:var(--soft); }
     .toolbarActions { display:flex; gap:8px; flex-wrap:wrap; }
     .statusText { color:var(--muted); font-size:12px; }
+    .listFilters { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 12px; border-bottom:1px solid var(--line); }
     .tableWrap { overflow:auto; }
     table { width:100%; border-collapse:collapse; min-width:1380px; }
     th, td { padding:9px 8px; text-align:left; vertical-align:top; border-bottom:1px solid rgba(16,16,16,.16); }
@@ -4320,9 +5047,16 @@ QUEUE_HTML = r"""<!doctype html>
           <button class="danger" onclick="clearPending()">清空等待任务</button>
         </div>
       </div>
+      <div class="listFilters">
+        <label for="queuePlatform">任务平台</label>
+        <select id="queuePlatform" onchange="currentPage = 1; renderTaskList()">
+          <option value="">全部平台</option><option value="tiktok">TikTok</option><option value="facebook">Facebook</option><option value="instagram">Instagram</option>
+        </select>
+        <span class="statusText">仅筛选下方任务；上方统计和队列操作始终覆盖全部平台。</span>
+      </div>
       <div class="tableWrap">
         <table>
-          <thead><tr><th>#</th><th>状态</th><th>视频</th><th>产品/国家</th><th>账号</th><th>发布文案</th><th>商品 ID</th><th>时间</th><th>错误</th><th>操作</th></tr></thead>
+          <thead><tr><th>#</th><th>状态</th><th>平台</th><th>成品</th><th>产品/国家</th><th>发布目标</th><th>发布文案</th><th>商品 ID</th><th>时间</th><th>错误</th><th>操作</th></tr></thead>
           <tbody id="rows"></tbody>
         </table>
       </div>
@@ -4340,6 +5074,7 @@ QUEUE_HTML = r"""<!doctype html>
     let currentPage = 1;
     const statusLabels = {pending:'等待中',running:'发布中',published:'已发布',failed:'失败',needs_review:'结果待确认',canceled:'已取消'};
     const filterLabels = {running:'正在发布',pending:'等待任务',problem:'异常任务',published:'已发布',canceled:'已取消'};
+    const platformLabels = {tiktok:'TikTok',facebook:'Facebook Reel',instagram:'Instagram Reel'};
     async function loadQueue() {
       const res = await fetch('/api/queue');
       const body = await res.json();
@@ -4387,9 +5122,9 @@ QUEUE_HTML = r"""<!doctype html>
       renderTaskList();
     }
     function filteredTasks() {
-      const tasks = queue ? (queue.tasks || []) : [];
-      if (activeStatus === 'problem') return tasks.filter(task => task.status === 'failed' || task.status === 'needs_review');
-      return tasks.filter(task => task.status === activeStatus);
+      const platform = document.getElementById('queuePlatform').value;
+      return (queue?.tasks || []).filter(task => (!platform || (task.platform || 'tiktok') === platform)
+        && (activeStatus === 'problem' ? ['failed', 'needs_review'].includes(task.status) : task.status === activeStatus));
     }
     function renderTaskList() {
       const tasks = filteredTasks();
@@ -4398,7 +5133,7 @@ QUEUE_HTML = r"""<!doctype html>
       const pageTasks = tasks.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
       document.getElementById('rows').innerHTML = pageTasks.length
         ? pageTasks.map(rowHtml).join('')
-        : `<tr><td colspan="10" class="empty">当前没有${escapeHtml(filterLabels[activeStatus])}的任务。</td></tr>`;
+        : `<tr><td colspan="11" class="empty">当前筛选下没有${escapeHtml(filterLabels[activeStatus])}的任务。</td></tr>`;
       document.querySelectorAll('.filterMetric').forEach(metric => {
         const active = metric.dataset.filter === activeStatus;
         metric.classList.toggle('active', active);
@@ -4417,15 +5152,30 @@ QUEUE_HTML = r"""<!doctype html>
     }
     function rowHtml(task) {
       const time = [task.created_at && `入队 ${task.created_at}`, task.started_at && `开始 ${task.started_at}`, task.completed_at && `完成 ${task.completed_at}`].filter(Boolean).join('<br>');
+      const skipped = Array.isArray(task.skipped_hashtags) ? task.skipped_hashtags : [];
+      const skippedNote = skipped.length ? `<br><small>已跳过未识别标签：${escapeHtml(skipped.join(' '))}</small>` : '';
+      const photo = task.content_type === 'photo';
+      const photoDetails = photo ? `<small>图文 · ${Array.isArray(task.photo_paths) ? task.photo_paths.length : 0} 张</small><br>` : '';
+      const photoTitle = photo ? `<strong>${escapeHtml(task.photo_title)}</strong><br>` : '';
+      const platform = task.platform || 'tiktok';
+      const profile = escapeHtml(task.profile_name || task.profile_id || '—');
+      const target = platform === 'facebook' || platform === 'instagram' ? `窗口：${profile}` : `账号：${profile}`;
       return `<tr>
         <td>${task.position}</td><td><span class="status ${escapeHtml(task.status)}">${escapeHtml(statusLabels[task.status] || task.status)}</span><br><small>尝试 ${task.attempts}</small></td>
-        <td class="videoName">${escapeHtml(task.video_name)}</td><td>${escapeHtml(task.product_code)} / ${escapeHtml(task.country)}</td>
-        <td>${escapeHtml(task.profile_name)}</td><td class="caption">${escapeHtml(task.caption)}</td><td>${task.attach_product ? escapeHtml(task.product_id) : '不挂车'}</td>
+        <td>${escapeHtml(platformLabels[platform] || platform)}</td>
+        <td class="videoName">${photoDetails}${escapeHtml(task.video_name)}</td><td>${escapeHtml(task.product_code)} / ${escapeHtml(task.country)}</td>
+        <td>${target}</td><td class="caption">${photoTitle}${escapeHtml(task.caption)}${skippedNote}</td><td>${platform !== 'tiktok' ? '—' : task.attach_product ? escapeHtml(task.product_id) : '不挂车'}</td>
         <td>${time}</td><td class="error">${escapeHtml(task.error || '')}</td><td><div class="actions">${taskActions(task)}</div></td>
       </tr>`;
     }
     function taskActions(task) {
+      if (task.platform && !Object.hasOwn(platformLabels, task.platform)) {
+        return ['pending', 'failed', 'needs_review'].includes(task.status)
+          ? `<span>尚未接通</span><button class="danger" onclick="taskAction(${task.id},'cancel')">取消</button>` : '';
+      }
       if (task.status === 'pending') return `<button onclick="taskAction(${task.id},'move_up')">↑</button><button onclick="taskAction(${task.id},'move_down')">↓</button><button class="danger" onclick="taskAction(${task.id},'cancel')">取消</button>`;
+      if ((task.platform === 'facebook' || task.platform === 'instagram') && task.status === 'needs_review') return `<button class="danger" onclick="cancelUnpublishedReel(${task.id},'${task.platform}')">确认未发布并取消</button>`;
+      if (task.content_type === 'photo' && task.status === 'needs_review') return `<button class="danger" onclick="cancelUnpublishedPhoto(${task.id})">确认未发布并取消</button>`;
       if (task.status === 'failed' || task.status === 'needs_review') return `<button onclick="retryTask(${task.id},'${task.status}')">重试</button><button class="danger" onclick="taskAction(${task.id},'cancel')">取消</button>`;
       return '';
     }
@@ -4442,8 +5192,16 @@ QUEUE_HTML = r"""<!doctype html>
       await post('/api/queue/control',{action, execution_mode:executionMode, scheduled_at:scheduledAt});
     }
     async function clearPending() {
-      if (!confirm('确认取消所有等待中任务？正在发布的任务不受影响。')) return;
+      if (!confirm('确认取消全部平台的等待中任务？当前筛选不影响此操作，正在发布的任务不受影响。')) return;
       await controlQueue('clear_pending');
+    }
+    async function cancelUnpublishedPhoto(id) {
+      if (!confirm('请先在 TikTok 核对这条图文。只有确认未发布，才取消任务以便重新入队。\n\n确认 TikTok 未发布这条图文？')) return;
+      await taskAction(id,'cancel');
+    }
+    async function cancelUnpublishedReel(id, platform) {
+      if (!confirm(`请先在该比特浏览器窗口内核对这条 ${platformLabels[platform]}。只有确认未发布，才取消任务以便重新入队。\n\n确认这条 Reel 未发布？`)) return;
+      await taskAction(id,'cancel');
     }
     async function retryTask(id, status) {
       const warning = status === 'needs_review' ? '这个任务的发布结果不明确，重试可能造成重复发布。\n\n' : '';
@@ -4485,6 +5243,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parsed.path == "/":
                 text_response(self, 200, render_app_page(HTML), "text/html; charset=utf-8")
+            elif parsed.path == "/photos":
+                text_response(self, 200, render_app_page(PHOTO_PAGE_HTML), "text/html; charset=utf-8")
             elif parsed.path == "/product-id":
                 text_response(self, 200, render_app_page(PRODUCT_ID_HTML), "text/html; charset=utf-8")
             elif parsed.path == "/records":
@@ -4505,6 +5265,12 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/state":
                 query = urllib.parse.parse_qs(parsed.query)
                 json_response(self, 200, cached_state_for_client(query.get("refresh", [""])[0] == "1"))
+            elif parsed.path == "/api/photos":
+                json_response(self, 200, photo_catalogue_payload())
+            elif parsed.path == "/api/photo":
+                query = urllib.parse.parse_qs(parsed.query)
+                path = safe_photo_path(FINISHED_PHOTO_ROOT, query.get("path", [""])[0])
+                serve_photo(self, path)
             elif parsed.path == "/api/product-ids":
                 json_response(self, 200, product_ids_payload())
             elif parsed.path == "/api/records":
@@ -4514,6 +5280,14 @@ class Handler(BaseHTTPRequestHandler):
                 json_response(self, 200, daily_kpis_payload(query.get("date", [""])[0]))
             elif parsed.path == "/api/queue":
                 json_response(self, 200, get_publish_queue().payload())
+            elif parsed.path == "/api/comments":
+                payload = comments.history(DATA_ROOT / "comments.sqlite3")
+                payload["batch"] = COMMENT_BATCH.status
+                json_response(self, 200, payload)
+            elif parsed.path == "/api/comments/logs":
+                json_response(self, 200, COMMENT_BATCH.logs(DATA_ROOT / "comments.sqlite3"))
+            elif parsed.path == "/api/comments/profiles":
+                json_response(self, 200, {"profiles": comment_profiles()})
             elif parsed.path == "/api/bitbrowser/profiles":
                 json_response(self, 200, list_bitbrowser_profiles())
             elif parsed.path == "/api/video":
@@ -4536,8 +5310,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API.
         parsed = urllib.parse.urlparse(self.path)
         try:
-            if parsed.path == "/api/tiktok/prepare-upload":
+            if parsed.path == "/api/comments/sync":
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("需要 JSON 请求")
+                json_response(self, 200, sync_comments(read_json_body(self).get("profile_id")))
+            elif parsed.path in ("/api/comments/preview", "/api/comments/execute"):
+                if self.headers.get_content_type() != "application/json" or self.headers.get("Origin"):
+                    raise ValueError("请从评论管理页面操作")
                 payload = read_json_body(self)
+                path = DATA_ROOT / "comments.sqlite3"
+                if parsed.path.endswith("/preview"):
+                    result = COMMENT_BATCH.prepare(path, payload.get("keys"))
+                else:
+                    result = COMMENT_BATCH.start(path, payload, COMMENT_LOCK, execution_window)
+                json_response(self, 200, result)
+            elif parsed.path == "/api/tiktok/prepare-upload":
+                payload = read_json_body(self)
+                require_tiktok_platform(payload.get("platform", "tiktok"))
                 result = prepare_tiktok_upload_locked(
                     str(payload.get("profile_id", "")),
                     str(payload.get("video_path", "")),
@@ -4547,8 +5336,14 @@ class Handler(BaseHTTPRequestHandler):
                 json_response(self, 200, result)
             elif parsed.path == "/api/queue/enqueue":
                 payload = read_json_body(self)
-                tasks = build_queue_tasks(payload)
-                task_ids = get_publish_queue().enqueue(tasks)
+                content_type = payload.get("content_type", "video")
+                if content_type == "photo":
+                    with PHOTO_LIBRARY_LOCK:
+                        task_ids = get_publish_queue().enqueue(build_photo_queue_tasks(payload))
+                elif content_type == "video":
+                    task_ids = get_publish_queue().enqueue(build_queue_tasks(payload))
+                else:
+                    raise ValueError("不支持的发布内容类型")
                 json_response(self, 200, {"ok": True, "task_ids": task_ids, "queue": get_publish_queue().payload()})
             elif parsed.path == "/api/queue/control":
                 payload = read_json_body(self)
@@ -4560,8 +5355,28 @@ class Handler(BaseHTTPRequestHandler):
                 json_response(self, 200, result)
             elif parsed.path == "/api/queue/task":
                 payload = read_json_body(self)
-                result = get_publish_queue().task_action(int(payload.get("task_id", 0)), str(payload.get("action", "")))
+                task_id, action = int(payload.get("task_id", 0)), str(payload.get("action", ""))
+                queue = get_publish_queue()
+                if action == "retry":
+                    with PHOTO_LIBRARY_LOCK:
+                        task = next((item for item in queue.payload()["tasks"] if item["id"] == task_id), None)
+                        if task and task["content_type"] == "photo" and task["status"] == "failed":
+                            for path in task["photo_paths"]:
+                                safe_photo_path(FINISHED_PHOTO_ROOT, path)
+                        result = queue.task_action(task_id, action)
+                else:
+                    result = queue.task_action(task_id, action)
                 json_response(self, 200, result)
+            elif parsed.path == "/api/photos/delete":
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("批量删除须提交 JSON 请求")
+                payload = read_json_body(self)
+                json_response(self, 200, delete_finished_photo_groups(payload.get("group_ids")))
+            elif parsed.path == "/api/photos/image/delete":
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError("删除图片须提交 JSON 请求")
+                payload = read_json_body(self)
+                json_response(self, 200, delete_finished_photo(payload.get("photo_path"), payload.get("revision")))
             elif parsed.path == "/api/video/delete":
                 payload = read_json_body(self)
                 result = delete_finished_video(str(payload.get("video_path", "")))

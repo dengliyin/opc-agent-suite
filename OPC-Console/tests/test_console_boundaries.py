@@ -25,8 +25,8 @@ class ConsoleBoundaryTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = load_console_module()
 
-    def test_console_orchestrates_exactly_thirteen_agents(self):
-        self.assertEqual(len(self.app.SERVICES), 13)
+    def test_console_orchestrates_exactly_eight_agents(self):
+        self.assertEqual(len(self.app.SERVICES), 8)
         self.assertEqual(set(self.app.ROUTE_TO_SERVICE.values()), set(self.app.SERVICES))
         self.assertNotIn("compose", self.app.SERVICES)
         self.assertNotIn("/compose", self.app.ROUTE_TO_SERVICE)
@@ -68,14 +68,14 @@ class ConsoleBoundaryTests(unittest.TestCase):
         response = mock.MagicMock()
         response.__enter__.return_value.status = 200
         with mock.patch.object(self.app.urllib.request, "urlopen", return_value=response) as urlopen:
-            self.assertTrue(self.app.service_running(self.app.SERVICES["hybrid_adapt"]))
+            self.assertTrue(self.app.service_running(self.app.SERVICES["adapt"]))
 
         request = urlopen.call_args.args[0]
         self.assertTrue(request.full_url.endswith("/health"))
 
     def test_command_line_healthcheck_uses_business_probe_paths(self):
         healthcheck = (WORKSPACE_ROOT / "scripts" / "docker_health.sh").read_text(encoding="utf-8")
-        self.assertEqual(healthcheck.count('"health"'), 14)
+        self.assertEqual(healthcheck.count('"health"'), 9)
         self.assertIn('[[ "$status" =~ ^2 ]]', healthcheck)
 
     def test_console_cards_are_navigation_only(self):
@@ -91,7 +91,7 @@ class ConsoleBoundaryTests(unittest.TestCase):
         self.assertNotIn("线路 1 · 爆款复刻", html)
         self.assertNotIn("统一归口 · 成品管理与发布", html)
         self.assertIn(
-            "const dashboardAgentIds=['analyze','script','adapt','unified_script','hybrid_script','hybrid_adapt','assemble','hybrid_voice','hybrid_mix','finished','auto_publish'];",
+            "const dashboardAgentIds=['analyze','script','adapt','unified_script','assemble','hybrid_voice','hybrid_mix','finished'];",
             html,
         )
         for primary_agent in (
@@ -99,16 +99,13 @@ class ConsoleBoundaryTests(unittest.TestCase):
             "script",
             "adapt",
             "unified_script",
-            "hybrid_script",
-            "hybrid_adapt",
             "assemble",
             "hybrid_voice",
             "hybrid_mix",
             "finished",
-            "auto_publish",
         ):
             self.assertEqual(html.count(f"'{primary_agent}'"), 1)
-        for hidden_agent in ("rewrite", "hybrid_analyze"):
+        for hidden_agent in ("rewrite", "hybrid_analyze", "auto_publish", "seedance_video", "minimax_video", "hybrid_script", "hybrid_adapt"):
             self.assertNotIn(f"'{hidden_agent}'", html)
 
     def test_agent_cards_are_compact_and_equal_sized(self):
@@ -123,7 +120,7 @@ class ConsoleBoundaryTests(unittest.TestCase):
         self.assertIn("/api/global-paths", self.app.PATH_SETTINGS_HTML)
         group_labels = {group["label"] for group in self.app.GLOBAL_PATH_GROUPS}
         self.assertIn("9992 · 脚本解析", group_labels)
-        self.assertIn("10006 → 9995 · 适配稿与片段产出", group_labels)
+        self.assertIn("9994 / 10006 → 9995 · 适配稿与片段产出", group_labels)
         group = next(group for group in self.app.GLOBAL_PATH_GROUPS if group["id"] == "9995")
         self.assertIn("VIDEO_ASSEMBLY_PENDING_ROOT", group["keys"])
         self.assertIn("VIDEO_ASSEMBLY_OUTPUT_ROOT", group["keys"])
@@ -134,15 +131,44 @@ class ConsoleBoundaryTests(unittest.TestCase):
         self.assertIn("全局 API / 模型设置", self.app.AI_SETTINGS_HTML)
         self.assertIn("/api/global-ai-settings", self.app.AI_SETTINGS_HTML)
         group_ids = {group["id"] for group in self.app.GLOBAL_AI_GROUPS}
-        self.assertEqual(group_ids, {"video_analysis", "text", "otu", "grok"})
+        self.assertEqual(
+            group_ids,
+            {
+                "video_analysis",
+                "text",
+                "otu",
+                "grok",
+                "seedance_image",
+                "seedance_video",
+                "minimax_image",
+                "minimax_video",
+            },
+        )
         self.assertIn("/api/global-ai-migration", self.app.AI_SETTINGS_HTML)
         self.assertIn("发现旧 Agent 配置冲突", self.app.AI_SETTINGS_HTML)
         self.assertIn("/api/ai-agent-restart", self.app.AI_SETTINGS_HTML)
         restart_labels = {group["id"]: group["restart_label"] for group in self.app.GLOBAL_AI_GROUPS}
-        self.assertEqual(restart_labels["video_analysis"], "重启 9992、10002")
-        self.assertEqual(restart_labels["text"], "重启 10006 与旧脚本 Agent")
+        self.assertEqual(restart_labels["video_analysis"], "重启 9992")
+        self.assertEqual(restart_labels["text"], "重启 9993、9994、10006")
         self.assertEqual(restart_labels["otu"], "重启 9995")
         self.assertEqual(restart_labels["grok"], "重启 9995")
+        self.assertEqual(restart_labels["seedance_image"], "重启 9995")
+        self.assertEqual(restart_labels["seedance_video"], "重启 9995")
+        self.assertEqual(restart_labels["minimax_image"], "重启 9995")
+        self.assertEqual(restart_labels["minimax_video"], "重启 9995")
+        fields = {field[0]: field[2] for field in self.app.GLOBAL_AI_FIELDS}
+        self.assertEqual(fields["SEEDANCE_IMAGE_BASE_URL"], "seedance_image")
+        self.assertEqual(fields["SEEDANCE_IMAGE_MODEL"], "seedance_image")
+        self.assertEqual(fields["SEEDANCE_IMAGE_API_KEY"], "seedance_image")
+        self.assertEqual(fields["SEEDANCE_VIDEO_BASE_URL"], "seedance_video")
+        self.assertEqual(fields["SEEDANCE_VIDEO_MODEL"], "seedance_video")
+        self.assertEqual(fields["SEEDANCE_VIDEO_API_KEY"], "seedance_video")
+        self.assertEqual(fields["MINIMAX_IMAGE_BASE_URL"], "minimax_image")
+        self.assertEqual(fields["MINIMAX_IMAGE_MODEL"], "minimax_image")
+        self.assertEqual(fields["MINIMAX_IMAGE_API_KEY"], "minimax_image")
+        self.assertEqual(fields["MINIMAX_VIDEO_BASE_URL"], "minimax_video")
+        self.assertEqual(fields["MINIMAX_VIDEO_MODEL"], "minimax_video")
+        self.assertEqual(fields["MINIMAX_VIDEO_API_KEY"], "minimax_video")
 
     def test_saving_global_ai_settings_masks_secrets_and_preserves_other_values(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -184,6 +210,30 @@ class ConsoleBoundaryTests(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertIn('OPC_VIDEO_ANALYSIS_API_KEY="vision-secret"', saved)
         self.assertIn('OPC_TEXT_API_KEY="text-secret"', saved)
+
+    def test_seedance_image_and_video_settings_migrate_to_separate_fields(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_file = Path(temp_dir) / ".env"
+            env_file.write_text(
+                'OTU_BASE_URL="https://image.example"\n'
+                'IMAGE_MODEL="image-model"\n'
+                'OTU_API_KEY="image-key"\n'
+                'SEEDANCE_BASE_URL="https://video.example"\n'
+                'SEEDANCE_MODEL="video-model"\n'
+                'NOTOKEN_API_KEY="video-key"\n',
+                encoding="utf-8",
+            )
+
+            count = self.app.migrate_seedance_split_settings(env_file)
+            values = self.app.read_env_values(env_file)
+
+        self.assertEqual(count, 6)
+        self.assertEqual(values["SEEDANCE_IMAGE_BASE_URL"], "https://image.example")
+        self.assertEqual(values["SEEDANCE_IMAGE_MODEL"], "image-model")
+        self.assertEqual(values["SEEDANCE_IMAGE_API_KEY"], "image-key")
+        self.assertEqual(values["SEEDANCE_VIDEO_BASE_URL"], "https://video.example")
+        self.assertEqual(values["SEEDANCE_VIDEO_MODEL"], "video-model")
+        self.assertEqual(values["SEEDANCE_VIDEO_API_KEY"], "video-key")
 
     def test_global_paths_are_read_from_container_config(self):
         with tempfile.TemporaryDirectory() as temp_dir:

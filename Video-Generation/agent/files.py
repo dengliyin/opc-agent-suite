@@ -14,7 +14,9 @@ from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import quote
 
 from PIL import Image, ImageOps
+from opc_shared.script_provenance import adaptation_freshness, content_fingerprint, file_fingerprint
 
+from .character_boards import character_board_current, character_portrait_path, character_role_records
 from .config import Settings
 from .markdown_parser import Segment, parse_segments
 from .product_lock import has_current_storyboard_product_lock
@@ -52,6 +54,7 @@ class ScriptFile:
     upstream_script_path: str = ""
     exported: bool = False
     script_type: str = ""
+    adaptation_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -71,7 +74,7 @@ class ScriptCandidate:
 
 
 def scan_scripts(settings: Settings, include_archived: bool = False) -> List[ScriptFile]:
-    if settings.workflow == "hybrid_omni":
+    if settings.is_hybrid:
         return _scan_hybrid_script_root(settings)
     scripts = _scan_script_root(settings, settings.script_root, exported=False)
     if include_archived:
@@ -83,7 +86,7 @@ def discover_active_script_candidates(
     settings: Settings,
     archived_active_paths: Iterable[str] = (),
 ) -> List[ScriptCandidate]:
-    if settings.workflow == "hybrid_omni":
+    if settings.is_hybrid:
         return _discover_hybrid_candidates(settings)
     root = settings.script_root
     if not root.exists():
@@ -171,6 +174,7 @@ def load_script_candidate(candidate: ScriptCandidate) -> Optional[ScriptFile]:
         created_at=candidate.created_at,
         upstream_script_path=candidate.upstream_script_path,
         script_type=candidate.script_type,
+        adaptation_sha256=content_fingerprint(markdown),
     )
 
 
@@ -248,6 +252,7 @@ def _scan_hybrid_script_root(settings: Settings) -> List[ScriptFile]:
                 batch_source="hybrid_adaptation",
                 source_script=source_script,
                 script_type=script_type,
+                adaptation_sha256=content_fingerprint(markdown),
             )
         )
     return scripts
@@ -274,7 +279,13 @@ def _scan_script_root(settings: Settings, root: Path, exported: bool) -> List[Sc
             markdown = _read_markdown(md_path)
             if markdown is None:
                 continue
-            segments = parse_segments(markdown)
+            try:
+                segments = parse_segments(markdown)
+            except ValueError:
+                # Older exported scripts may use a retired Markdown layout.
+                # They still suppress the matching active script via the archive path,
+                # but must not make the entire catalog refresh fail.
+                continue
             scripts.append(
                 ScriptFile(
                     product_name=product_name,
@@ -284,6 +295,7 @@ def _scan_script_root(settings: Settings, root: Path, exported: bool) -> List[Sc
                     segments=segments,
                     reference_images=tuple(reference_images),
                     exported=True,
+                    adaptation_sha256=content_fingerprint(markdown),
                 )
             )
         return scripts
@@ -316,6 +328,7 @@ def _scan_script_root(settings: Settings, root: Path, exported: bool) -> List[Sc
                     segments=segments,
                     reference_images=tuple(reference_images),
                     exported=exported,
+                    adaptation_sha256=content_fingerprint(markdown),
                 )
             )
     return scripts
@@ -339,9 +352,16 @@ def _active_script_archived(settings: Settings, product_name: str, md_path: Path
     for date_dir in _safe_iterdir(completed_root):
         if not date_dir.is_dir() or not _is_date_folder(date_dir.name):
             continue
-        archived_md = date_dir / product_name / md_path.stem / md_path.name
-        if archived_md.exists():
-            return True
+        product_archive = date_dir / product_name
+        for archive_dir in _safe_iterdir(product_archive):
+            archived_md = archive_dir / md_path.name
+            if not archived_md.is_file():
+                continue
+            if (
+                file_fingerprint(archived_md) == file_fingerprint(md_path)
+                and adaptation_freshness(md_path)["state"] != "stale"
+            ):
+                return True
     return False
 
 
@@ -542,7 +562,7 @@ def storyboard_image_path(md_path: Path, segment_index: int, prefix: str = "") -
 
 def video_output_path(settings: Settings, product_name: str, md_path: Path, segment_index: int) -> Path:
     suffix = "omni" if settings.provider == "omni" else settings.provider
-    if settings.workflow == "hybrid_omni":
+    if settings.is_hybrid:
         relative = md_path.resolve().relative_to(settings.script_root.resolve())
         if len(relative.parts) < 3 or relative.parts[0] not in {"混剪-钩子", "混剪-CTA"}:
             raise ValueError(f"混剪适配脚本目录层级无效：{md_path}")
@@ -561,7 +581,66 @@ def export_marker_path(md_path: Path) -> Path:
 
 
 def script_exported(md_path: Path) -> bool:
-    return export_marker_path(md_path).exists()
+    marker = read_export_marker(md_path)
+    if not marker:
+        return False
+    saved_hash = marker.get("adaptation_sha256")
+    if saved_hash:
+        return saved_hash == file_fingerprint(md_path)
+    archived_md = Path(str(marker.get("md_path") or ""))
+    if archived_md.is_file() and archived_md.resolve() != md_path.resolve():
+        return file_fingerprint(archived_md) == file_fingerprint(md_path)
+    return not marker.get("exported_at") or md_path.stat().st_mtime <= float(marker["exported_at"])
+
+
+def adaptation_stale_reason(script: ScriptFile) -> str:
+    if getattr(script, "exported", False):
+        return ""
+    freshness = adaptation_freshness(script.md_path, getattr(script, "upstream_script_path", "") or None)
+    if freshness["state"] == "stale":
+        return "原脚本已更新，需重新适配"
+    return ""
+
+
+def script_freshness_signature(md_path: Path) -> str:
+    freshness = adaptation_freshness(md_path)
+    return ":".join(str(freshness.get(key) or "") for key in ("state", "source_sha256", "output_sha256"))
+
+
+def generation_meta_path(path: Path) -> Path:
+    return path.with_name(path.name + ".generation.json")
+
+
+def artifact_matches_script(path: Path, script: ScriptFile) -> bool:
+    if not path.is_file() or adaptation_stale_reason(script):
+        return False
+    metadata_path = generation_meta_path(path)
+    if metadata_path.is_file():
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            return metadata.get("adaptation_sha256") == file_fingerprint(script.md_path)
+        except (OSError, ValueError, AttributeError):
+            return False
+    # Older assets have no fingerprint. Keep them valid unless their script is newer.
+    try:
+        return path.stat().st_mtime_ns >= script.md_path.stat().st_mtime_ns
+    except OSError:
+        return not getattr(script, "adaptation_sha256", "")
+
+
+def record_generation_source(path: Path, script: ScriptFile) -> None:
+    generation_meta_path(path).write_text(
+        json.dumps({"adaptation_sha256": getattr(script, "adaptation_sha256", "") or file_fingerprint(script.md_path)}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def require_current_script(script: ScriptFile) -> None:
+    reason = adaptation_stale_reason(script)
+    if reason:
+        raise ValueError(f"{script.md_path.name}：{reason}")
+    if getattr(script, "adaptation_sha256", "") and script.adaptation_sha256 != file_fingerprint(script.md_path):
+        raise ValueError(f"{script.md_path.name}：适配脚本已更新，请重新提交任务")
 
 
 def read_export_marker(md_path: Path) -> Dict[str, Any]:
@@ -678,6 +757,7 @@ def script_to_dict(settings: Settings, script: ScriptFile) -> Dict[str, object]:
         for segment in script.segments
     ]
     generation_status = script_generation_status(script, segments, marker)
+    stale_reason = adaptation_stale_reason(script)
     reference_images = getattr(script, "reference_images", ())
     if not reference_images and script.reference_image is not None:
         reference_images = (script.reference_image,)
@@ -687,6 +767,7 @@ def script_to_dict(settings: Settings, script: ScriptFile) -> Dict[str, object]:
         "md_path": str(script.md_path),
         "md_name": script.md_path.name,
         "country_code": script_country_code(script.product_name, script.md_path.name),
+        "source_video_id": script_source_video_id(script.md_path.name),
         "reference_image": str(script.reference_image) if script.reference_image else None,
         "reference_url": artifact_url(script.reference_image, settings.api_base_path) if script.reference_image else None,
         "reference_images": [
@@ -705,7 +786,10 @@ def script_to_dict(settings: Settings, script: ScriptFile) -> Dict[str, object]:
         "created_at": getattr(script, "created_at", ""),
         "upstream_script_path": getattr(script, "upstream_script_path", ""),
         "script_type": getattr(script, "script_type", ""),
-        "complete": True if exported else generation_status["full_mode_complete"],
+        "adaptation_stale": bool(stale_reason),
+        "stale_reason": stale_reason,
+        "generation_stale": any(segment.get("generation_stale") for segment in segments),
+        "complete": not stale_reason and (True if exported else generation_status["full_mode_complete"]),
         "has_video": generation_status["has_video"],
         "full_mode_complete": generation_status["full_mode_complete"],
         "exported": exported,
@@ -724,6 +808,28 @@ def script_country_code(product_name: str, md_name: str) -> str:
     return code if code in ISO_ALPHA2_COUNTRY_CODES else ""
 
 
+def script_source_video_id(md_name: str) -> str:
+    matches = re.findall(r"(?<!\d)(\d{15,22})(?!\d)", Path(md_name).stem)
+    return matches[-1] if matches else ""
+
+
+def source_person_reference_path(
+    settings: Settings,
+    script: ScriptFile,
+) -> Optional[Path]:
+    if settings.workflow not in {"seedance", "minimax"} or settings.segment_reference_root is None:
+        return None
+    video_id = script_source_video_id(script.md_path.name)
+    if not video_id:
+        return None
+    return (
+        settings.segment_reference_root
+        / script.product_name
+        / video_id
+        / "人物参考图.png"
+    )
+
+
 def segment_to_dict(settings: Settings, script: ScriptFile, segment: Segment, marker: Optional[Dict[str, Any]] = None) -> Dict[str, object]:
     prefix = settings.artifact_prefix
     marker = marker or {}
@@ -739,14 +845,39 @@ def segment_to_dict(settings: Settings, script: ScriptFile, segment: Segment, ma
         or exported_asset_path(marker, original_storyboard_path, "copied_files")
         or original_storyboard_path
     )
-    character_current = image_output_current(settings, character_path)
+    uses_character_board = settings.workflow in {"seedance", "minimax"}
+    board_current = not uses_character_board or character_board_current(character_path, segment)
+    character_script_current = artifact_matches_script(character_path, script)
+    character_current = image_output_current(settings, character_path) and board_current and character_script_current
+    character_roles = []
+    if uses_character_board:
+        for record in character_role_records(character_path):
+            role_id = str(record.get("id") or "")
+            if not re.fullmatch(r"character_\d{2,}", role_id):
+                continue
+            portrait = character_portrait_path(character_path, role_id)
+            if record.get("portrait") != portrait.name:
+                continue
+            character_roles.append(
+                {
+                    "id": role_id,
+                    "description": str(record.get("description") or ""),
+                    "path": str(portrait),
+                    "exists": portrait.is_file(),
+                    "url": artifact_url(portrait, settings.api_base_path) if portrait.is_file() else None,
+                }
+            )
     storyboard_product_lock_current = has_current_storyboard_product_lock(storyboard_path, script.product_name, script.reference_image)
     storyboard_current = (
         storyboard_product_lock_current
         and image_output_current(settings, storyboard_path)
+        and artifact_matches_script(storyboard_path, script)
     )
     original_video_path = video_output_path(settings, script.product_name, script.md_path, segment.index)
     video_path = exported_asset_path(marker, original_video_path, "moved_files") or original_video_path
+    video_current = artifact_matches_script(video_path, script)
+    stale_reason = adaptation_stale_reason(script) or "适配脚本已更新，需重新生成"
+    source_reference_path = source_person_reference_path(settings, script)
     return {
         "index": segment.index,
         "title": segment.title,
@@ -756,16 +887,32 @@ def segment_to_dict(settings: Settings, script: ScriptFile, segment: Segment, ma
         "character_path": str(character_path),
         "character_exists": character_current,
         "character_stale": character_path.exists() and not character_current,
-        "character_stale_reason": image_stale_reason(settings, character_path) if character_path.exists() and not character_current else "",
+        "character_stale_reason": (
+            stale_reason if character_path.exists() and not character_script_current else
+            "旧版人物图或角色单图不完整，请运行功能1生成独立角色参考板"
+            if character_path.exists() and not board_current
+            else image_stale_reason(settings, character_path) if character_path.exists() and not character_current else ""
+        ),
         "character_url": artifact_url(character_path, settings.api_base_path) if character_current else None,
+        "character_roles": character_roles,
         "storyboard_path": str(storyboard_path),
         "storyboard_exists": storyboard_current,
         "storyboard_stale": storyboard_path.exists() and not storyboard_current,
-        "storyboard_stale_reason": image_stale_reason(settings, storyboard_path, product_lock_current=storyboard_product_lock_current) if storyboard_path.exists() and not storyboard_current else "",
+        "storyboard_stale_reason": (stale_reason if not artifact_matches_script(storyboard_path, script) else image_stale_reason(settings, storyboard_path, product_lock_current=storyboard_product_lock_current)) if storyboard_path.exists() and not storyboard_current else "",
         "storyboard_url": artifact_url(storyboard_path, settings.api_base_path) if storyboard_current else None,
         "video_path": str(video_path),
-        "video_exists": video_path.exists(),
-        "video_url": artifact_url(video_path, settings.api_base_path) if video_path.exists() else None,
+        "video_exists": video_current,
+        "video_stale": video_path.exists() and not video_current,
+        "video_stale_reason": stale_reason if video_path.exists() and not video_current else "",
+        "generation_stale": any(path.exists() and not artifact_matches_script(path, script) for path in (character_path, storyboard_path, video_path)),
+        "video_url": artifact_url(video_path, settings.api_base_path) if video_current else None,
+        "source_reference_path": str(source_reference_path) if source_reference_path else None,
+        "source_reference_exists": bool(source_reference_path and source_reference_path.exists()),
+        "source_reference_url": (
+            artifact_url(source_reference_path, settings.api_base_path)
+            if source_reference_path and source_reference_path.exists()
+            else None
+        ),
     }
 
 
@@ -814,6 +961,10 @@ def script_generation_status(
     segments: List[Dict[str, object]],
     marker: Dict[str, Any],
 ) -> Dict[str, bool]:
+    if adaptation_stale_reason(script) or (
+        marker.get("adaptation_sha256") and marker["adaptation_sha256"] != file_fingerprint(script.md_path)
+    ):
+        return {"has_video": False, "full_mode_complete": False}
     exported_names = {
         Path(str(path)).name
         for key in ("copied_files", "moved_files")
@@ -839,15 +990,17 @@ def script_generation_status(
             ),
             "",
         )
-        character_done = bool(segment["character_exists"]) or character_name in exported_names
-        storyboard_done = bool(segment["storyboard_exists"]) or storyboard_name in exported_names
-        video_done = bool(segment["video_exists"]) or bool(video_name)
+        character_done = bool(segment["character_exists"]) or (not segment.get("character_stale") and character_name in exported_names)
+        storyboard_done = bool(segment["storyboard_exists"]) or (not segment.get("storyboard_stale") and storyboard_name in exported_names)
+        video_done = bool(segment["video_exists"]) or (not segment.get("video_stale") and bool(video_name))
         has_video = has_video or video_done
         full_mode_complete = full_mode_complete and character_done and storyboard_done and video_done
     return {"has_video": has_video, "full_mode_complete": full_mode_complete}
 
 
 def script_is_complete(settings: Settings, script: ScriptFile) -> bool:
+    if adaptation_stale_reason(script):
+        return False
     if not script.segments:
         return False
     if bool(getattr(script, "exported", False)) or script_exported(script.md_path):
@@ -856,6 +1009,8 @@ def script_is_complete(settings: Settings, script: ScriptFile) -> bool:
 
 
 def missing_assets_for_script(settings: Settings, script: ScriptFile) -> List[str]:
+    if adaptation_stale_reason(script):
+        return [adaptation_stale_reason(script)]
     missing: List[str] = []
     prefix = settings.artifact_prefix
     marker = read_export_marker(script.md_path) if bool(getattr(script, "exported", False)) or script_exported(script.md_path) else {}
@@ -868,7 +1023,9 @@ def missing_assets_for_script(settings: Settings, script: ScriptFile) -> List[st
             or exported_asset_path(marker, original_character_path, "copied_files")
             or original_character_path
         )
-        if not image_output_current(settings, character_path):
+        if not artifact_matches_script(character_path, script) or not image_output_current(settings, character_path) or (
+            settings.workflow in {"seedance", "minimax"} and not character_board_current(character_path, segment)
+        ):
             missing.append(f"片段{segment.index}人物图")
         original_storyboard_path = storyboard_image_path(script.md_path, segment.index, prefix)
         storyboard_path = (
@@ -879,11 +1036,12 @@ def missing_assets_for_script(settings: Settings, script: ScriptFile) -> List[st
         storyboard_current = (
             has_current_storyboard_product_lock(storyboard_path, script.product_name, script.reference_image)
             and image_output_current(settings, storyboard_path)
+            and artifact_matches_script(storyboard_path, script)
         )
         if not storyboard_current:
             missing.append(f"片段{segment.index}故事版")
         original_video_path = video_output_path(settings, script.product_name, script.md_path, segment.index)
         video_path = exported_asset_path(marker, original_video_path, "moved_files") or original_video_path
-        if not video_path.exists():
+        if not artifact_matches_script(video_path, script):
             missing.append(f"片段{segment.index}视频")
     return missing

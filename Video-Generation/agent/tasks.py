@@ -13,24 +13,47 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .api_clients import ApiError, GrokClient, Image2Client, OmniClient, RunningHubSkyReelsClient
 from .config import Settings, mask_secrets
+from .character_boards import (
+    character_board_current,
+    character_portrait_current,
+    character_portrait_path,
+    character_portrait_signature,
+    character_role_records,
+    compose_character_board,
+    record_character_portrait,
+    write_scene_board_manifest,
+)
 from .files import (
     ScriptFile,
+    artifact_matches_script,
     character_image_path,
     ensure_parent,
     image_matches_aspect,
+    record_generation_source,
+    require_current_script,
     scan_scripts,
     script_to_dict,
     storyboard_image_path,
     summarize_catalog,
+    source_person_reference_path,
     video_output_path,
 )
 from .markdown_parser import (
+    CharacterRole,
     Segment,
     build_direct_video_prompt,
+    build_seedance_character_prompt,
+    build_seedance_direct_video_prompt,
+    build_seedance_storyboard_image_prompt,
+    build_seedance_video_prompt,
     build_storyboard_image_prompt,
     build_video_prompt,
     character_source_segment_index,
+    segment_character_roles,
 )
+from .seedance_client import SeedanceClient, seedance_duration
+from .minimax_client import MiniMaxClient, minimax_duration
+from .realism_style import get_realism_style
 from .product_lock import (
     build_character_product_reference_prompt,
     build_storyboard_product_lock_prompt,
@@ -62,15 +85,19 @@ class JobManager:
         script_paths: Optional[List[str]] = None,
         script_concurrency: Optional[int] = None,
         reference_images: Optional[Dict[str, str]] = None,
+        source_reference_segments: Optional[Dict[str, List[int]]] = None,
     ) -> Dict[str, Any]:
         if stage not in VALID_STAGES:
             raise ValueError(f"未知任务阶段：{stage}")
 
         selected_scripts = _normalize_script_paths(script_paths)
         selected_references = _normalize_reference_images(reference_images)
+        selected_source_segments = _normalize_source_reference_segments(source_reference_segments)
         scripts = scan_scripts(self.settings)
         if selected_scripts is not None:
             scripts = [script for script in scripts if script.md_path.resolve() in selected_scripts]
+        for script in scripts:
+            require_current_script(script)
         _bind_script_references(scripts, selected_references, require_selection=True)
         selected_concurrency = _normalize_script_concurrency(script_concurrency, self.settings.script_concurrency)
         job_id = uuid.uuid4().hex[:12]
@@ -81,6 +108,7 @@ class JobManager:
             "overwrite": self.settings.overwrite if overwrite is None else bool(overwrite),
             "script_paths": sorted(str(path) for path in selected_scripts) if selected_scripts is not None else None,
             "reference_images": {key: str(path) for key, path in selected_references.items()},
+            "source_reference_segments": selected_source_segments,
             "script_concurrency": selected_concurrency,
             "status": "queued",
             "cancel_requested": False,
@@ -225,6 +253,8 @@ class JobManager:
             if not scripts:
                 raise ValueError("没有匹配的已勾选脚本")
         scripts = _bind_script_references(scripts, selected_references, require_selection=True)
+        for script in scripts:
+            require_current_script(script)
         if stage == "smart":
             if overwrite:
                 self._run_relay_pipeline(job_id, selected_scripts, scripts, overwrite)
@@ -811,6 +841,7 @@ class JobManager:
             return not (
                 has_current_storyboard_product_lock(output, script.product_name, script.reference_image)
                 and _image_output_current_for_api(image_settings, output, api)
+                and artifact_matches_script(output, script)
             )
         if stage == "storyboards":
             _client, api, image_settings = self._image_client_for("storyboards")
@@ -818,10 +849,11 @@ class JobManager:
             return not (
                 has_current_storyboard_product_lock(output, script.product_name, script.reference_image)
                 and _image_output_current_for_api(image_settings, output, api)
+                and artifact_matches_script(output, script)
             )
         if stage == "videos":
             output = video_output_path(self.settings, script.product_name, script.md_path, segment.index)
-            return not output.exists()
+            return not artifact_matches_script(output, script)
         return False
 
     def _repair_character_block_reason(self, script: ScriptFile, segment: Segment) -> str:
@@ -838,6 +870,7 @@ class JobManager:
         if (
             has_current_storyboard_product_lock(source, script.product_name, script.reference_image)
             and _image_output_current_for_api(image_settings, source, api)
+            and artifact_matches_script(source, script)
         ):
             return ""
         if source.exists() and not has_current_storyboard_product_lock(source, script.product_name, script.reference_image):
@@ -1058,14 +1091,22 @@ class JobManager:
         image_api: Optional[str] = None,
         image_settings: Optional[Settings] = None,
     ) -> str:
+        require_current_script(script)
         image_settings = image_settings or self.settings
         image_api = image_api or ("grok" if self.settings.provider == "grok" else "otu")
         output = character_image_path(script.md_path, segment.index, self.settings.artifact_prefix)
         has_product_lock = has_current_storyboard_product_lock(output, script.product_name, script.reference_image)
+        role_workflow = self.settings.workflow in {"seedance", "minimax"}
         if output.exists() and not overwrite:
-            if has_product_lock and _image_output_current_for_api(image_settings, output, image_api):
+            if artifact_matches_script(output, script) and has_product_lock and _image_output_current_for_api(image_settings, output, image_api) and (
+                not role_workflow or character_board_current(output, segment)
+            ):
                 return "已存在，跳过"
-            if not has_product_lock:
+            if not artifact_matches_script(output, script):
+                self._log(job_id, "info", f"片段{segment.index} 人物图：适配脚本已更新，重新生成当前版本")
+            elif role_workflow and not character_board_current(output, segment):
+                self._log(job_id, "info", f"片段{segment.index} 人物图：保留旧图，改为逐角色生成并拼成带编号参考板")
+            elif not has_product_lock:
                 self._log(job_id, "info", f"片段{segment.index} 人物图：旧人物图缺少当前产品锁，自动重做")
             else:
                 expected_aspect = _expected_image_aspect_for_api(image_settings, image_api)
@@ -1074,9 +1115,25 @@ class JobManager:
         if script.reference_image is None:
             raise RuntimeError(f"{script.product_name} 缺少产品参考图，无法生成人物图")
 
+        if self.settings.workflow in {"seedance", "minimax"}:
+            result = self._process_seedance_character(
+                job_id,
+                image_client,
+                script,
+                segment,
+                output,
+                image_api,
+                image_settings,
+                overwrite=overwrite,
+            )
+            record_generation_source(output, script)
+            return result
+
         if segment.reuses_character:
             source_index = character_source_segment_index(script.segments, segment)
             source = character_image_path(script.md_path, source_index, self.settings.artifact_prefix)
+            if not artifact_matches_script(source, script):
+                raise RuntimeError(f"复用源人物图已过期：片段{source_index}，请先重新运行源片段")
             if not has_current_storyboard_product_lock(source, script.product_name, script.reference_image):
                 raise RuntimeError(f"复用源人物图缺少当前产品锁：片段{source_index}，请先重新运行源片段")
             if not _image_output_current_for_api(image_settings, source, image_api):
@@ -1088,6 +1145,7 @@ class JobManager:
             if source.resolve() != output.resolve():
                 shutil.copy2(source, output)
             write_storyboard_product_lock_meta(output, script.product_name, script.reference_image, 1)
+            record_generation_source(output, script)
             return f"复用片段{source_index}人物图"
 
         character_reference_sources = []
@@ -1095,6 +1153,8 @@ class JobManager:
             if source_index >= segment.index:
                 raise RuntimeError(f"人物参考来源必须早于当前片段：Segment {source_index}")
             source = character_image_path(script.md_path, source_index, self.settings.artifact_prefix)
+            if not artifact_matches_script(source, script):
+                raise RuntimeError(f"参考源人物图已过期：片段{source_index}，请先重新运行源片段")
             if not _image_output_current_for_api(image_settings, source, image_api):
                 expected_aspect = _expected_image_aspect_for_api(image_settings, image_api)
                 if source.exists():
@@ -1125,7 +1185,143 @@ class JobManager:
             f"片段{segment.index} 人物图",
         )
         write_storyboard_product_lock_meta(output, script.product_name, script.reference_image, 1)
+        record_generation_source(output, script)
         return "已生成"
+
+    def _process_seedance_character(
+        self,
+        job_id: str,
+        image_client: Image2Client,
+        script: ScriptFile,
+        segment: Segment,
+        output: Path,
+        image_api: str,
+        image_settings: Settings,
+        *,
+        overwrite: bool = False,
+    ) -> str:
+        roles = segment_character_roles(segment)
+        selected_source_segments = self.get(job_id).get("source_reference_segments") or {}
+        use_source_reference = segment.index in selected_source_segments.get(str(script.md_path.resolve()), [])
+
+        source_indices = list(segment.character_reference_segment_indices)
+        for source_index in source_indices:
+            if source_index >= segment.index:
+                raise RuntimeError(f"人物参考来源必须早于当前片段：Segment {source_index}")
+        references = [script.reference_image]
+        ensure_parent(output)
+        if not roles:
+            realism_style = self._character_realism_style(job_id, script, segment) if use_source_reference else ""
+            prompt = build_seedance_character_prompt(segment, has_identity_reference=False, realism_style=realism_style)
+            self._generate_character_portrait(job_id, image_client, prompt, references, output, image_api, image_settings, f"片段{segment.index} 无人物场景图")
+            write_scene_board_manifest(output)
+            write_storyboard_product_lock_meta(output, script.product_name, script.reference_image, 1)
+            return "已生成无人物场景参考图"
+
+        # Resolve every identity before making any paid request for this segment.
+        plans = []
+        state_update = any(word in segment.character_generation_mode for word in ("状态更新", "重新生成"))
+        all_prior_segments = [prior for prior in reversed(script.segments) if prior.index < segment.index]
+        prior_segments = all_prior_segments
+        if source_indices:
+            prior_segments = [prior for prior in prior_segments if prior.index in source_indices]
+        for role in roles:
+            source = None
+            previous_description = ""
+            for prior in prior_segments:
+                prior_board = character_image_path(script.md_path, prior.index, self.settings.artifact_prefix)
+                record = next((item for item in character_role_records(prior_board) if item["id"] == role.character_id), None)
+                if record is None:
+                    continue
+                prior_role = next((item for item in segment_character_roles(prior) if item.character_id == role.character_id), None)
+                if prior_role is not None and prior_role.description and prior_role.description != record.get("description"):
+                    raise RuntimeError(f"来源片段{prior.index} 的 {role.character_id} 描述已变化，请先运行来源片段的功能1")
+                portrait = character_portrait_path(prior_board, role.character_id)
+                if artifact_matches_script(portrait, script) and _image_output_current_for_api(image_settings, portrait, image_api) and has_current_storyboard_product_lock(portrait, script.product_name, script.reference_image):
+                    source, previous_description = portrait, str(record.get("description") or "")
+                    break
+            known_identity = any(int(role.character_id.split("_")[1]) in prior.defined_character_indices for prior in all_prior_segments)
+            if source is None and (segment.character_generation_mode == "直接复用" or known_identity):
+                raise RuntimeError(f"此前生成的新角色单图不存在或已过期：{role.character_id}，请先运行来源片段的功能1")
+            if not role.description:
+                role = CharacterRole(role.character_id, previous_description)
+            if not role.description:
+                raise RuntimeError(f"{role.character_id} 缺少独立人物描述，未提交付费生成")
+            if source is not None and not state_update and role.description != previous_description:
+                raise RuntimeError(f"{role.character_id} 的外观描述与来源不同，请将生成方式设为“状态更新”；未提交付费生成")
+            plans.append((role, source))
+
+        # Preserve successful legacy portraits on partial-job resume. Changing the
+        # reference policy must not silently charge to replace existing people.
+        legacy_roles = set()
+        if not overwrite:
+            records = {record["id"]: record for record in character_role_records(output)}
+            for role, _source in plans:
+                portrait = character_portrait_path(output, role.character_id)
+                record = records.get(role.character_id, {})
+                if record and not record.get("generation_policy") and record.get("description") == role.description and artifact_matches_script(portrait, script) and has_current_storyboard_product_lock(portrait, script.product_name, script.reference_image) and _image_output_current_for_api(image_settings, portrait, image_api):
+                    legacy_roles.add(role.character_id)
+        needs_generation = any((source is None or state_update) and role.character_id not in legacy_roles for role, source in plans)
+        realism_style = self._character_realism_style(job_id, script, segment) if use_source_reference and needs_generation else ""
+        self._log(job_id, "info", f"片段{segment.index} 人物图：共 {len(roles)} 个角色，逐角色处理；原片质感文字参考{'开启' if realism_style else '关闭（复用角色不重新分析）' if use_source_reference else '关闭'}")
+        generated = 0
+        for position, (role, source) in enumerate(plans, 1):
+            self._raise_if_cancelled(job_id)
+            label = f"片段{segment.index} {role.character_id}（{position}/{len(plans)}）"
+            if role.character_id in legacy_roles:
+                self._log(job_id, "info", f"{label}：保留已有角色图；需要更换人物请勾选强制重跑功能1")
+                continue
+            portrait = character_portrait_path(output, role.character_id)
+            role_references = [*references, *([source] if source is not None else [])]
+            prompt = build_seedance_character_prompt(segment, role=role, has_identity_reference=source is not None, realism_style=realism_style)
+            signature = character_portrait_signature(role, role_references, prompt)
+            if not overwrite and artifact_matches_script(portrait, script) and character_portrait_current(output, role, signature) and has_current_storyboard_product_lock(portrait, script.product_name, script.reference_image) and _image_output_current_for_api(image_settings, portrait, image_api):
+                self._log(job_id, "info", f"{label}：独立角色图已完成，跳过付费生成")
+                continue
+            if source is not None and not state_update:
+                shutil.copy2(source, portrait)
+                self._log(job_id, "info", f"{label}：复用同 ID 独立角色图，不重新生成")
+            else:
+                self._generate_character_portrait(job_id, image_client, prompt, role_references, portrait, image_api, image_settings, label)
+                generated += 1
+            write_storyboard_product_lock_meta(portrait, script.product_name, script.reference_image, 1)
+            record_generation_source(portrait, script)
+            record_character_portrait(output, role, signature)
+        compose_character_board(output, [role for role, _source in plans])
+        write_storyboard_product_lock_meta(output, script.product_name, script.reference_image, 1)
+        return f"已生成角色参考板（{len(plans)} 角色，新生成 {generated} 张）"
+
+    def _character_realism_style(self, job_id: str, script: ScriptFile, segment: Segment) -> str:
+        source_reference = source_person_reference_path(self.settings, script)
+        if source_reference is None:
+            raise RuntimeError("脚本文件名中未找到原爆款视频 ID，无法匹配真实感参考图")
+        if not source_reference.is_file():
+            raise RuntimeError(f"缺少原爆款真实感参考图：{source_reference}")
+        style = get_realism_style(
+            source_reference,
+            progress=lambda message: self._log(job_id, "info", f"片段{segment.index} 拍摄质感分析：{message}"),
+        )
+        self._raise_if_cancelled(job_id)
+        return style
+
+    def _generate_character_portrait(
+        self, job_id: str, image_client: Any, prompt: str, references: list[Path],
+        output: Path, image_api: str, image_settings: Settings, label: str,
+    ) -> None:
+        pending = output.with_name(output.stem + ".pending.png")
+        try:
+            self._validate_generated_image_or_retry(
+                job_id,
+                lambda: image_client.generate_with_references(
+                    _image_prompt_with_aspect_guard(prompt, _expected_image_aspect_for_api(image_settings, image_api)),
+                    references, pending,
+                    progress=lambda message: self._log(job_id, "info", f"{label}：{message}"),
+                ),
+                pending, image_settings, image_api, label,
+            )
+            pending.replace(output)
+        finally:
+            pending.unlink(missing_ok=True)
 
     def _process_storyboard(
         self,
@@ -1137,12 +1333,15 @@ class JobManager:
         image_api: Optional[str] = None,
         image_settings: Optional[Settings] = None,
     ) -> str:
+        require_current_script(script)
         image_settings = image_settings or self.settings
         image_api = image_api or ("grok" if self.settings.provider == "grok" else "otu")
+        if self.settings.workflow in {"seedance", "minimax"}:
+            self._require_character_board(script, segment)
         output = storyboard_image_path(script.md_path, segment.index, self.settings.artifact_prefix)
         has_product_lock = has_current_storyboard_product_lock(output, script.product_name, script.reference_image)
         has_valid_aspect = _image_output_current_for_api(image_settings, output, image_api)
-        if output.exists() and has_product_lock and has_valid_aspect and not overwrite:
+        if artifact_matches_script(output, script) and has_product_lock and has_valid_aspect and not overwrite:
             return "已存在，跳过"
         if output.exists() and has_product_lock and not has_valid_aspect and not overwrite:
             expected_aspect = _expected_image_aspect_for_api(image_settings, image_api)
@@ -1151,6 +1350,8 @@ class JobManager:
             self._log(job_id, "info", f"片段{segment.index} 故事版图：旧故事版缺少当前产品锁，自动重做")
 
         character_path = character_image_path(script.md_path, segment.index, self.settings.artifact_prefix)
+        if character_path.exists() and not artifact_matches_script(character_path, script):
+            raise RuntimeError("当前片段人物图未生成或已过期，请先重新运行功能1")
         _character_client, character_api, character_settings = self._image_client_for("characters")
         if not _image_output_current_for_api(character_settings, character_path, character_api):
             if character_path.exists():
@@ -1160,9 +1361,14 @@ class JobManager:
         assert script.reference_image is not None
         storyboard_aspect_ratio = _expected_image_aspect_for_api(image_settings, image_api)
         storyboard_size = "" if image_api == "grok" else image_settings.image_size
+        storyboard_prompt = (
+            build_seedance_storyboard_image_prompt(segment)
+            if self.settings.workflow in {"seedance", "minimax"}
+            else build_storyboard_image_prompt(segment)
+        )
         locked_prompt = build_storyboard_product_lock_prompt(
             script.product_name,
-            build_storyboard_image_prompt(segment),
+            storyboard_prompt,
             storyboard_size,
             storyboard_aspect_ratio,
         )
@@ -1181,6 +1387,7 @@ class JobManager:
             f"片段{segment.index} 故事版图",
         )
         write_storyboard_product_lock_meta(output, script.product_name, script.reference_image, 1)
+        record_generation_source(output, script)
         return "已生成"
 
     def _validate_generated_image_or_retry(
@@ -1221,13 +1428,14 @@ class JobManager:
         video_api: Optional[str] = None,
         video_settings: Optional[Settings] = None,
     ) -> str:
+        require_current_script(script)
         video_settings = video_settings or self.settings
         video_api = video_api or ("grok" if self.settings.provider == "grok" else "otu")
         output = video_output_path(self.settings, script.product_name, script.md_path, segment.index)
         output_matches_reference = len(getattr(script, "reference_images", (script.reference_image,))) <= 1 or has_current_storyboard_product_lock(
             output, script.product_name, script.reference_image
         )
-        if output.exists() and output_matches_reference and not overwrite:
+        if artifact_matches_script(output, script) and output_matches_reference and not overwrite:
             return "已存在，跳过"
         if output.exists() and not output_matches_reference and not overwrite:
             self._log(job_id, "info", f"片段{segment.index} {self.settings.video_display_label}：产品 SKU 已切换，自动重做")
@@ -1235,19 +1443,41 @@ class JobManager:
             self._log(job_id, "info", f"片段{segment.index} {self.settings.video_display_label}：强制重跑，旧视频会保留到新视频成功覆盖")
 
         storyboard_path = storyboard_image_path(script.md_path, segment.index, self.settings.artifact_prefix)
+        if storyboard_path.exists() and not artifact_matches_script(storyboard_path, script):
+            raise RuntimeError("当前片段故事版图未生成或已过期，请先重新运行功能2")
         if not has_current_storyboard_product_lock(storyboard_path, script.product_name, script.reference_image):
             raise RuntimeError("缺少通过产品锁生成的当前片段故事版图，请先重新运行功能2")
         _storyboard_client, storyboard_api, storyboard_settings = self._image_client_for("storyboards")
         if not _image_output_current_for_api(storyboard_settings, storyboard_path, storyboard_api):
             raise RuntimeError(_stale_image_message(storyboard_settings, storyboard_api, storyboard_path, "当前片段故事版图", "功能2"))
 
-        video_prompt = build_video_prompt(segment)
+        video_prompt = (
+            build_seedance_video_prompt(segment)
+            if self.settings.workflow in {"seedance", "minimax"}
+            else build_video_prompt(segment)
+        )
         self._log(
             job_id,
             "info",
             f"片段{segment.index} {self.settings.video_display_label}：故事板仅作导演参考 + 当前片段逐镜头脚本，禁止整页故事板进入成片",
         )
-        if video_api == "grok":
+        if video_api == "seedance":
+            omni_client.generate_video(
+                video_prompt,
+                storyboard_path,
+                output,
+                progress=lambda message: self._log(job_id, "info", f"片段{segment.index} {self.settings.video_display_label}：{message}"),
+                duration=seedance_duration(_segment_duration_value(segment, video_settings.function_video_duration)),
+            )
+        elif video_api == "minimax":
+            omni_client.generate_video(
+                video_prompt,
+                storyboard_path,
+                output,
+                progress=lambda message: self._log(job_id, "info", f"片段{segment.index} {self.settings.video_display_label}：{message}"),
+                duration=minimax_duration(_segment_duration_value(segment, video_settings.function_video_duration)),
+            )
+        elif video_api == "grok":
             omni_client.generate_video(
                 video_prompt,
                 storyboard_path,
@@ -1264,6 +1494,7 @@ class JobManager:
             )
         assert script.reference_image is not None
         write_storyboard_product_lock_meta(output, script.product_name, script.reference_image, 1)
+        record_generation_source(output, script)
         return "已生成"
 
     def _process_direct_video(
@@ -1276,12 +1507,13 @@ class JobManager:
         video_api: Optional[str] = None,
         video_settings: Optional[Settings] = None,
     ) -> str:
+        require_current_script(script)
         video_settings = video_settings or self.settings
         video_api = video_api or ("grok" if self.settings.provider == "grok" else "otu")
 
         output = video_output_path(self.settings, script.product_name, script.md_path, segment.index)
         output_matches_reference = has_current_storyboard_product_lock(output, script.product_name, script.reference_image)
-        if output.exists() and output_matches_reference and not overwrite:
+        if artifact_matches_script(output, script) and output_matches_reference and not overwrite:
             return "已存在，跳过"
         if output.exists() and not output_matches_reference and not overwrite:
             self._log(job_id, "info", f"片段{segment.index} 快速模式{self.settings.video_display_label}：产品图片内容或 SKU 已变化，自动重做")
@@ -1289,6 +1521,10 @@ class JobManager:
             self._log(job_id, "info", f"片段{segment.index} 快速模式{self.settings.video_display_label}：强制重跑，旧视频会保留到新视频成功覆盖")
 
         character_path = character_image_path(script.md_path, segment.index, self.settings.artifact_prefix)
+        if character_path.exists() and not artifact_matches_script(character_path, script):
+            raise RuntimeError("当前片段人物图未生成或已过期，请先重新运行功能1")
+        if self.settings.workflow in {"seedance", "minimax"}:
+            self._require_character_board(script, segment)
         _character_client, character_api, character_settings = self._image_client_for("characters")
         if not _image_output_current_for_api(character_settings, character_path, character_api):
             if character_path.exists():
@@ -1297,13 +1533,35 @@ class JobManager:
         if script.reference_image is None or not script.reference_image.exists():
             raise RuntimeError("缺少产品参考图，无法生成快速模式视频")
 
-        video_prompt = build_direct_video_prompt(segment)
+        video_prompt = (
+            build_seedance_direct_video_prompt(segment)
+            if self.settings.workflow in {"seedance", "minimax"}
+            else build_direct_video_prompt(segment)
+        )
         self._log(
             job_id,
             "info",
             f"片段{segment.index} 快速模式{self.settings.video_display_label}：使用产品主参考图（第1张） + 人物图（第2张） + 当前片段镜头脚本，prompt {len(video_prompt)} 字符",
         )
-        if video_api == "grok":
+        if video_api == "seedance":
+            omni_client.generate_video(
+                video_prompt,
+                script.reference_image,
+                output,
+                progress=lambda message: self._log(job_id, "info", f"片段{segment.index} 快速模式{self.settings.video_display_label}：{message}"),
+                duration=seedance_duration(_segment_duration_value(segment, video_settings.function_video_duration)),
+                reference_paths=[character_path],
+            )
+        elif video_api == "minimax":
+            omni_client.generate_video(
+                video_prompt,
+                script.reference_image,
+                output,
+                progress=lambda message: self._log(job_id, "info", f"片段{segment.index} 快速模式{self.settings.video_display_label}：{message}"),
+                duration=minimax_duration(_segment_duration_value(segment, video_settings.function_video_duration)),
+                reference_paths=[character_path],
+            )
+        elif video_api == "grok":
             omni_client.generate_video(
                 video_prompt,
                 script.reference_image,
@@ -1321,7 +1579,13 @@ class JobManager:
                 reference_paths=[character_path],
             )
         write_storyboard_product_lock_meta(output, script.product_name, script.reference_image, 1)
+        record_generation_source(output, script)
         return "已生成"
+
+    def _require_character_board(self, script: ScriptFile, segment: Segment) -> None:
+        board = character_image_path(script.md_path, segment.index, self.settings.artifact_prefix)
+        if not character_board_current(board, segment):
+            raise RuntimeError(f"片段{segment.index} 缺少新版独立角色参考板或角色单图，请先运行功能1；旧图不会自动裁切或删除")
 
     def _image_client_for(self, stage: str) -> tuple[Any, str, Settings]:
         api, model = _split_api_model(_stage_api_model(self.settings, stage))
@@ -1345,6 +1609,12 @@ class JobManager:
 
     def _video_client_for(self) -> tuple[Any, str, Settings]:
         api, model = _split_api_model(_stage_api_model(self.settings, "videos"))
+        if api == "seedance":
+            runtime_settings = replace(self.settings, seedance_model=model)
+            return SeedanceClient(runtime_settings), "seedance", runtime_settings
+        if api == "minimax":
+            runtime_settings = replace(self.settings, minimax_model=model)
+            return MiniMaxClient(runtime_settings), "minimax", runtime_settings
         if api == "grok":
             runtime_settings = replace(
                 self.settings,
@@ -1447,6 +1717,16 @@ def _normalize_reference_images(reference_images: Optional[Dict[str, str]]) -> D
         for product_name, path in (reference_images or {}).items()
         if product_name and path
     }
+
+
+def _normalize_source_reference_segments(
+    source_reference_segments: Optional[Dict[str, List[int]]],
+) -> Dict[str, List[int]]:
+    normalized: Dict[str, List[int]] = {}
+    for script_path, indices in (source_reference_segments or {}).items():
+        path = str(Path(script_path).expanduser().resolve())
+        normalized[path] = sorted({int(index) for index in indices if int(index) > 0})
+    return normalized
 
 
 def _bind_script_references(
@@ -1631,13 +1911,17 @@ def _safe_int(value: Any, fallback: int) -> int:
 
 
 def _segment_duration_seconds(segment: Segment, fallback: int) -> int:
+    return max(6, min(30, round(_segment_duration_value(segment, fallback))))
+
+
+def _segment_duration_value(segment: Segment, fallback: int) -> float:
     matches = re.findall(r"(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?", segment.time_range or "")
     if len(matches) < 2:
-        return max(6, min(30, fallback))
+        return float(fallback)
 
     def to_seconds(match: tuple[str, str, str]) -> float:
         minutes, seconds, millis = match
         return int(minutes) * 60 + int(seconds) + (int(millis.ljust(3, "0")) / 1000 if millis else 0)
 
-    duration = round(max(0.0, to_seconds(matches[1]) - to_seconds(matches[0])))
-    return max(6, min(30, duration or fallback))
+    duration = max(0.0, to_seconds(matches[1]) - to_seconds(matches[0]))
+    return duration or float(fallback)

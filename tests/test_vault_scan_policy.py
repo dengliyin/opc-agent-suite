@@ -13,7 +13,7 @@ def read(relative: str) -> str:
 def test_all_compose_agents_use_lightweight_health_endpoints() -> None:
     compose = read("docker-compose.yml")
 
-    assert compose.count("HEALTH_PATH: /health") == 14
+    assert compose.count("HEALTH_PATH: /health") == 9
     assert "HEALTH_PATH: /api/" not in compose
 
 

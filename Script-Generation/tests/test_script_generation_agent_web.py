@@ -148,6 +148,10 @@ class ScriptGenerationAgentWebTests(unittest.TestCase):
         command = GenerationJob()._subprocess_command({"script_total_duration": "8秒"})
         self.assertNotIn("--total-duration", command)
 
+    def test_mutation_hint_requires_an_existing_confirmed_clone(self):
+        self.assertIn("裂变只读取已确认的复刻稿", HTML_PAGE)
+        self.assertNotIn("生成时会先自动复刻", HTML_PAGE)
+
     def test_save_state_uses_process_only_model_override(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

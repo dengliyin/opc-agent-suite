@@ -7,7 +7,11 @@
 - `agent_settings.json`：智能体主配置。保存模型名、目标视频模型、片段时长、内部归档项目和能力文件名；Web 界面不再重复确认产品信息。
 - `agent_secrets.local.json`：本地 API Key。该文件已被 `.gitignore` 忽略，不要提交。
 - `agent_secrets.example.json`：密钥文件模板，可用于重建 `agent_secrets.local.json`。
-- `veo_script_adaptation_prompt.md`：脚本修改/适配提示词。
+- `veo_script_adaptation_prompt.md`：Veo 脚本修改/适配提示词。
+- `omni_script_adaptation_prompt.md`：Omni 脚本适配提示词。
+- `seedance_script_adaptation_prompt.md`：Seedance 15 秒固定窗口脚本适配提示词。
+- `minimax_script_adaptation_prompt.md`：Minimax 15 秒固定窗口脚本适配提示词。
+- `grok_script_adaptation_prompt.md`：Grok 脚本适配提示词。
 
 ## 使用边界
 
