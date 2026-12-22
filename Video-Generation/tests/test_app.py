@@ -10,15 +10,31 @@ from agent import app as app_module
 STATIC_APP_JS = Path(__file__).resolve().parents[1] / "static" / "app.js"
 
 
+def test_role_portraits_are_not_displayed_as_separate_links():
+    source = STATIC_APP_JS.read_text(encoding="utf-8")
+    assert 'showSeedanceReference ? "角色参考板" : "人物图"' in source
+    assert "角色参考板 / 独立角色图" not in source
+    assert "renderCharacterRoleLinks" not in source
+    assert "segment.character_roles" not in source
+
+
 class FakeManager:
     def __init__(self, *, block_start=False):
         self.block_start = block_start
         self.started = []
 
-    def start(self, stage="all", overwrite=None, script_paths=None, script_concurrency=None, reference_images=None):
+    def start(
+        self,
+        stage="all",
+        overwrite=None,
+        script_paths=None,
+        script_concurrency=None,
+        reference_images=None,
+        source_reference_segments=None,
+    ):
         if self.block_start:
             raise ValueError("当前 Agent 已有任务正在运行，请先停止或等待完成后再启动新任务")
-        self.started.append((stage, overwrite, script_paths, script_concurrency, reference_images))
+        self.started.append((stage, overwrite, script_paths, script_concurrency, reference_images, source_reference_segments))
         return {
             "id": "fake_job",
             "stage": stage,
@@ -67,7 +83,7 @@ def test_run_lock_is_per_agent(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["id"] == "fake_job"
-    assert grok.started == [("characters", False, ["/tmp/a.md"], 8, None)]
+    assert grok.started == [("characters", False, ["/tmp/a.md"], 8, None, None)]
 
 
 def test_same_agent_run_is_accepted_for_manager_queue(monkeypatch):
@@ -83,7 +99,27 @@ def test_same_agent_run_is_accepted_for_manager_queue(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["status"] == "queued"
-    assert omni.started == [("characters", False, ["/tmp/a.md"], None, None)]
+    assert omni.started == [("characters", False, ["/tmp/a.md"], None, None, None)]
+
+
+def test_seedance_run_passes_optional_source_reference_segments(monkeypatch):
+    seedance = FakeManager()
+    monkeypatch.setattr(app_module, "job_managers", {"seedance": seedance})
+    client = TestClient(app_module.app)
+
+    response = client.post(
+        "/seedance/api/run",
+        json={
+            "stage": "characters",
+            "script_paths": ["/tmp/a.md"],
+            "source_reference_segments": {"/tmp/a.md": [1]},
+        },
+    )
+
+    assert response.status_code == 200
+    assert seedance.started == [
+        ("characters", False, ["/tmp/a.md"], None, None, {"/tmp/a.md": [1]}),
+    ]
 
 
 def test_removed_product_video_stage_is_rejected(monkeypatch):
@@ -154,7 +190,7 @@ def test_hybrid_omni_run_uses_independent_manager(monkeypatch):
     )
 
     assert response.status_code == 200
-    assert hybrid.started == [("videos", False, ["/tmp/hook.md"], None, None)]
+    assert hybrid.started == [("videos", False, ["/tmp/hook.md"], None, None, None)]
 
 
 def test_hybrid_omni_routes_and_page_exist():
@@ -170,7 +206,7 @@ def test_hybrid_omni_routes_and_page_exist():
     assert "/hybrid-omni/api/archived-scripts" in paths
     response = client.get("/hybrid-omni")
     assert response.status_code == 200
-    assert "混剪钩子与 CTA Omni 片段产出" in response.text
+    assert response.content == client.get("/omni").content
     assert 'id="exportSelectedButton"' in response.text
     assert "导出已选" in response.text
     assert 'id="deleteSelectedScriptsButton"' in response.text
@@ -349,6 +385,61 @@ def test_incremental_catalog_rebases_archived_paths_to_current_vault(monkeypatch
     assert payload["scripts"] == previous
 
 
+def test_seedance_and_minimax_keep_cleaned_exports_in_archive_catalog(monkeypatch, tmp_path):
+    archived_path = tmp_path / "06合成工作区" / "seedance" / "2026-11-05" / "P1" / "script" / "script.md"
+    previous = [
+        {
+            "product_name": "P1",
+            "md_path": str(archived_path),
+            "segments": [],
+            "complete": True,
+            "exported": True,
+            "media_cleaned": True,
+            "scan_key": str(archived_path),
+            "scan_signature": "archived",
+            "temperature": "cold",
+        }
+    ]
+    monkeypatch.setattr(
+        app_module,
+        "load_snapshot",
+        lambda *_args: {"payload": {"scripts": previous, "scan_state": {"schema_version": 2}}},
+    )
+
+    for workflow in ("seedance", "minimax"):
+        active_root = tmp_path / "04适配脚本" / workflow
+        captured = []
+        monkeypatch.setattr(
+            app_module,
+            "discover_active_script_candidates",
+            lambda _settings, archive_paths: captured.extend(archive_paths) or [],
+        )
+
+        payload = app_module._incremental_catalog_payload(
+            SimpleNamespace(workflow=workflow, script_root=active_root),
+            workflow,
+        )
+
+        expected = str((active_root / "P1" / "script.md").resolve())
+        assert captured == [expected]
+        assert payload["scripts"] == previous
+        assert payload["summary"]["cleaned_exported_scripts"] == 1
+
+
+def test_seedance_and_minimax_full_scan_includes_archives(monkeypatch):
+    included = []
+    monkeypatch.setattr(
+        app_module,
+        "scan_scripts",
+        lambda _settings, include_archived=False: included.append(include_archived) or [],
+    )
+
+    for workflow in ("seedance", "minimax"):
+        app_module._full_catalog_payload(SimpleNamespace(workflow=workflow))
+
+    assert included == [True, True]
+
+
 def test_media_cleanup_route_is_owned_by_assembly_agent():
     paths = {route.path for route in app_module.app.routes}
 
@@ -373,6 +464,26 @@ def test_catalog_polling_is_deduplicated_after_terminal_job():
     assert "}).finally(() => {\n  setInterval(pollJobs, 4000);\n});" in source
     assert 'full ? "&full=true" : ""' in source
     assert 'id="fullRefreshButton"' in (Path(__file__).resolve().parents[1] / "static" / "omni.html").read_text(encoding="utf-8")
+
+
+def test_character_stage_submits_selected_product_reference():
+    source = STATIC_APP_JS.read_text(encoding="utf-8")
+
+    assert 'if (stage !== "characters")' not in source
+    assert "referenceImages[productName] = selectedReference || references[0].path;" in source
+    assert "reference_images: referenceImages" in source
+
+
+def test_seedance_source_reference_is_optional_and_submitted_per_batch():
+    source = STATIC_APP_JS.read_text(encoding="utf-8")
+    seedance_html = (Path(__file__).resolve().parents[1] / "static" / "seedance.html").read_text(encoding="utf-8")
+
+    assert 'id="batchSourceReferenceToggle"' in seedance_html
+    assert "selectedSourceReferenceSegments" not in source
+    assert "data-source-reference-path" not in source
+    assert '$("#batchSourceReferenceToggle")?.checked' in source
+    assert '.filter((segment) => segment.source_reference_exists)' in source
+    assert "source_reference_segments: sourceReferenceSegments" in source
 
 
 def test_api_settings_save_is_process_only(monkeypatch):

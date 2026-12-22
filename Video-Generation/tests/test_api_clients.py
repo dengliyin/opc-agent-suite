@@ -172,6 +172,55 @@ def test_gpt_image_2_prompt_uses_async_video_endpoint(monkeypatch: Any, tmp_path
     assert output.read_bytes() == expected
 
 
+def test_gpt_image_2_5_uses_async_endpoint_and_forces_portrait_1k(monkeypatch: Any, tmp_path: Path) -> None:
+    output = tmp_path / "character.png"
+    expected = b"async-character-2.5"
+    base_settings = settings_for(tmp_path)
+    settings = Settings(
+        **{
+            **base_settings.__dict__,
+            "image_model": "gpt-image-2.5",
+            "image_size": "2160x3840",
+            "image_poll_interval_seconds": 0,
+            "image_timeout_seconds": 1,
+        }
+    )
+
+    class FakeClient:
+        def __enter__(self) -> "FakeClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(self, url: str, headers: Dict[str, str], json: Dict[str, Any]) -> FakeResponse:
+            assert url == "https://otuapi.com/v1/videos"
+            assert json == {
+                "model": "gpt-image-2.5",
+                "prompt": "人物图 prompt",
+                "size": "720x1280",
+            }
+            return FakeResponse(
+                {
+                    "id": "task_image_25",
+                    "status": "completed",
+                    "progress": 100,
+                    "url": "https://cdn.example/character-25.png",
+                }
+            )
+
+        def get(self, url: str, *args: Any, **kwargs: Any) -> FakeResponse:
+            assert url == "https://cdn.example/character-25.png"
+            return FakeResponse(content=expected)
+
+    monkeypatch.setattr(api_clients.httpx, "Client", lambda timeout: FakeClient())
+
+    result = Image2Client(settings).generate_from_prompt("人物图 prompt", output)
+
+    assert result["task_id"] == "task_image_25"
+    assert output.read_bytes() == expected
+
+
 def test_gpt_image_2_references_use_async_images_array(monkeypatch: Any, tmp_path: Path) -> None:
     reference = tmp_path / "ref.png"
     Image.new("RGB", (1024, 1024), (255, 0, 0)).save(reference)

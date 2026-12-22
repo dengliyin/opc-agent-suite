@@ -58,6 +58,8 @@ Install and prewarm the optional local karaoke runtime once before first use:
 bash scripts/install_caption_runtime.sh
 ```
 
+Linux/Docker and Windows use faster-whisper; macOS retains mlx-whisper. For Docker, install assembly requirements in the image and prepare the model once with `docker compose exec video-generation python assembly/scripts/prepare_caption_model.py`. The cache is persisted at `/assembly-work/caption-models`. Downloading is a setup step only; transcription must use local files and never fall back to a remote API. Check both the backend and cached model before enabling karaoke captions.
+
 Validate the packaged app:
 
 ```bash

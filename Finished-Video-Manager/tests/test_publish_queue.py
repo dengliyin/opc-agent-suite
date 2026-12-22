@@ -24,7 +24,339 @@ def task(name: str, profile_id: str = "profile-1") -> dict:
     }
 
 
+def photo_task(name: str) -> dict:
+    return {
+        **task(name),
+        "content_type": "photo",
+        "video_path": f"TEST-商品/{name}",
+        "video_name": name,
+        "photo_paths": [f"TEST-商品/{name}-01.png", f"TEST-商品/{name}-02.png"],
+        "photo_title": "图文标题",
+    }
+
+
+def facebook_task(name: str) -> dict:
+    return {**task(name), "platform": "facebook"}
+
+
 class PublishQueueTest(unittest.TestCase):
+    def test_legacy_queue_migrates_platform_and_dispatches_as_tiktok(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            calls = []
+            queue = PublishQueue(path, lambda item: {})
+            video_id = queue.enqueue([task("legacy-platform")])[0]
+            published_id = queue.enqueue([task("legacy-published")])[0]
+            with sqlite3.connect(path) as connection:
+                connection.execute("UPDATE queue_tasks SET status='published' WHERE id=?", (published_id,))
+                for column in ("platform", "facebook_page_key", "facebook_page_name"):
+                    connection.execute(f"ALTER TABLE queue_tasks DROP COLUMN {column}")
+            queue = PublishQueue(path, lambda item: calls.append(item["platform"]) or {})
+            row, published = queue.payload()["tasks"]
+            self.assertEqual((row["id"], row["platform"]), (video_id, "tiktok"))
+            self.assertEqual((row["facebook_page_key"], row["facebook_page_name"]), ("", ""))
+            self.assertEqual((published["id"], published["status"], published["platform"]), (published_id, "published", "tiktok"))
+            queue.control("resume")
+            queue._execute_next()
+            self.assertEqual(calls, ["tiktok"])
+
+    def test_unconnected_platforms_do_not_enqueue_retry_or_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            calls = []
+            queue = PublishQueue(
+                path, lambda item: calls.append("executor") or {},
+                profile_closer=lambda item: calls.append("closer") or {}, interval_seconds=0,
+            )
+            for platform in ("unrecognised", ""):
+                with self.subTest(platform=platform), self.assertRaises(ValueError):
+                    queue.enqueue([task("valid"), {**task("closed"), "platform": platform}])
+            self.assertFalse(queue.payload()["tasks"])
+            old_id = queue.enqueue([task("shared")])[0]
+            with sqlite3.connect(path) as connection:
+                connection.execute(
+                    "UPDATE queue_tasks SET platform='unrecognised', execution_mode_override='visible' WHERE id=?",
+                    (old_id,),
+                )
+            new_id = queue.enqueue([{**task("shared"), "platform": "tiktok"}])[0]
+            with self.assertRaisesRegex(ValueError, "已在队列中"):
+                queue.enqueue([{**task("shared"), "platform": "tiktok"}])
+            queue.control("resume")
+            queue._execute_next()
+            self.assertFalse(calls)
+            old, new = queue.payload()["tasks"]
+            self.assertEqual((old["platform"], old["status"]), ("unrecognised", "failed"))
+            self.assertIn("unrecognised", old["error"])
+            self.assertEqual((new["id"], new["status"]), (new_id, "pending"))
+            with self.assertRaises(ValueError):
+                queue.task_action(old_id, "retry")
+
+    def test_facebook_target_is_persisted_and_published_independently_of_tiktok(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "queue.sqlite3"
+            video = facebook_task("shared")
+            queue = PublishQueue(db, lambda item: {})
+            queue.enqueue([video, task("shared")])
+            with self.assertRaisesRegex(ValueError, "视频已在队列中"):
+                queue.enqueue([video])
+            calls, closed = [], []
+            queue = PublishQueue(
+                db, lambda item: calls.append(item) or {"published": True, "url": "/reel/42"},
+                interval_seconds=0, profile_closer=lambda item: closed.append(item["platform"]) or {},
+            )
+            queue._execute_next()
+            self.assertFalse(calls)
+            queue.control("resume", "headless")
+            queue._execute_next()
+            row = queue.payload()["tasks"][0]
+            self.assertEqual((row["status"], row["result_url"]), ("published", "/reel/42"))
+            self.assertEqual(calls[0]["profile_id"], video["profile_id"])
+            self.assertEqual((calls[0]["facebook_page_key"], calls[0]["facebook_page_name"]), ("", ""))
+            self.assertEqual(calls[0]["execution_mode"], "headless")
+            self.assertEqual([calls[0][field] for field in ("attach_product", "product_id", "product_short_name")], [False, "", ""])
+            self.assertFalse(closed)
+            with self.assertRaisesRegex(ValueError, "视频已发布"):
+                queue.enqueue([{**video, "profile_id": "other-window"}])
+            queue._execute_next()
+            self.assertEqual([item["platform"] for item in calls], ["facebook", "tiktok"])
+            self.assertEqual(closed, ["tiktok"])
+
+    def test_legacy_facebook_row_keeps_its_metadata_and_runs_in_its_original_window(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "queue.sqlite3"
+            calls = []
+            queue = PublishQueue(db, lambda item: {})
+            job, = queue.enqueue([facebook_task("legacy-fb")])
+            with sqlite3.connect(db) as connection:
+                connection.execute(
+                    "UPDATE queue_tasks SET facebook_page_key='old-key', facebook_page_name='Old page' WHERE id=?",
+                    (job,),
+                )
+            queue = PublishQueue(db, lambda item: calls.append(item["profile_id"]) or {"published": True})
+            row, = queue.payload()["tasks"]
+            self.assertEqual((row["facebook_page_key"], row["facebook_page_name"]), ("old-key", "Old page"))
+            queue.control("resume")
+            queue._execute_next()
+            self.assertEqual(calls, ["profile-1"])
+
+    def test_missing_facebook_target_and_facebook_photos_cannot_run(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "queue.sqlite3"
+            calls = []
+            queue = PublishQueue(db, lambda item: calls.append(item) or {"published": True})
+            for invalid in (
+                {"profile_id": ""}, {"profile_id": " "}, {"profile_id": None},
+                {"content_type": "photo"},
+            ):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    queue.enqueue([{**facebook_task("invalid"), **invalid}])
+            task_id = queue.enqueue([facebook_task("broken")])[0]
+            with sqlite3.connect(db) as connection:
+                connection.execute("UPDATE queue_tasks SET profile_id='' WHERE id=?", (task_id,))
+            queue.control("resume")
+            queue._execute_next()
+            self.assertEqual(queue.payload()["counts"], {"failed": 1})
+            self.assertFalse(calls)
+            with self.assertRaisesRegex(ValueError, "比特浏览器窗口"):
+                queue.task_action(task_id, "retry")
+
+    def test_uncertain_facebook_result_pauses_and_blocks_requeue_and_retry(self) -> None:
+        for result in ({}, {"published": False}, {"published": "yes"}, None):
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as directory:
+                queue = PublishQueue(Path(directory) / "queue.sqlite3", lambda item: result, interval_seconds=0)
+                video = facebook_task("ambiguous")
+                review_id, _ = queue.enqueue([video, task("wait")])
+                queue.control("resume")
+                queue._execute_next()
+                queue._execute_next()
+                self.assertTrue(queue.payload()["paused"])
+                self.assertEqual(queue.payload()["counts"], {"needs_review": 1, "pending": 1})
+                with self.assertRaisesRegex(ValueError, "不能直接重试"):
+                    queue.task_action(review_id, "retry")
+                with self.assertRaisesRegex(ValueError, "视频发布结果待核对"):
+                    queue.enqueue([video])
+
+    def test_facebook_retry_needs_new_explicit_start_and_does_not_close_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            calls, closed = [], []
+
+            def execute(item):
+                calls.append(item["execution_mode"])
+                if len(calls) == 1:
+                    raise RuntimeError("上传前失败")
+                return {"published": True}
+
+            queue = PublishQueue(
+                Path(directory) / "queue.sqlite3", execute, interval_seconds=0,
+                profile_closer=lambda item: closed.append(item["profile_id"]) or {},
+            )
+            retry_id = queue.enqueue([facebook_task("retry")])[0]
+            queue.control("resume", "headless")
+            queue._execute_next()
+            self.assertTrue(queue.task_action(retry_id, "retry")["paused"])
+            queue._execute_next()
+            self.assertEqual(calls, ["headless"])
+            queue.control("resume", "headless")
+            queue._execute_next()
+            self.assertEqual(calls, ["headless", "visible"])
+            self.assertFalse(closed)
+
+    def test_facebook_is_not_added_to_a_preexisting_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "queue.sqlite3"
+            queue = PublishQueue(db, lambda item: {})
+            retry_id, _ = queue.enqueue([facebook_task("failed"), task("scheduled")])
+            with sqlite3.connect(db) as connection:
+                connection.execute("UPDATE queue_tasks SET status='failed' WHERE id=?", (retry_id,))
+            start_time = time.time() + 600
+            queue.control("schedule", "visible", start_time)
+            with self.assertRaisesRegex(ValueError, "预约"):
+                queue.task_action(retry_id, "retry")
+            with self.assertRaisesRegex(ValueError, "预约"):
+                queue.enqueue([facebook_task("new")])
+            self.assertEqual(queue.payload()["counts"], {"failed": 1, "pending": 1})
+            self.assertEqual(queue.payload()["scheduled_at"], start_time)
+
+    def test_tiktok_then_facebook_keep_the_shared_window_open(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            closed = []
+            queue = PublishQueue(
+                Path(directory) / "queue.sqlite3", lambda item: {"published": True}, interval_seconds=0,
+                profile_closer=lambda item: closed.append(item["profile_id"]) or {},
+            )
+            queue.enqueue([task("shared"), facebook_task("shared")])
+            queue.control("resume")
+            queue._execute_next()
+            queue._execute_next()
+            self.assertEqual(queue.payload()["counts"], {"published": 2})
+            self.assertFalse(closed)
+
+    def test_facebook_retry_cannot_duplicate_another_published_or_uncertain_task(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "queue.sqlite3"
+            queue = PublishQueue(db, lambda item: {})
+            failed_id = queue.enqueue([facebook_task("earlier")])[0]
+            with sqlite3.connect(db) as connection:
+                connection.execute("UPDATE queue_tasks SET status='failed' WHERE id=?", (failed_id,))
+            later_id = queue.enqueue([facebook_task("earlier")])[0]
+            for status in ("published", "needs_review"):
+                with sqlite3.connect(db) as connection:
+                    connection.execute("UPDATE queue_tasks SET status=? WHERE id=?", (status, later_id))
+                with self.subTest(status=status), self.assertRaisesRegex(ValueError, "已发布|待核对"):
+                    queue.task_action(failed_id, "retry")
+
+    def test_video_retry_rejects_only_same_platform_active_path_even_after_move(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            old_path, new_path = "/old/clip.mp4", "/new/clip.mp4"
+            queue = PublishQueue(path, lambda item: {})
+            failed_id = queue.enqueue([{**task("clip"), "video_path": old_path}])[0]
+            with sqlite3.connect(path) as connection:
+                connection.execute("UPDATE queue_tasks SET status='failed' WHERE id=?", (failed_id,))
+            queue = PublishQueue(path, lambda item: {}, video_path_resolver=lambda p: new_path if p == old_path else p)
+            active_id = queue.enqueue([{**task("clip"), "video_path": new_path}])[0]
+            for status in ("pending", "running"):
+                with sqlite3.connect(path) as connection:
+                    connection.execute("UPDATE queue_tasks SET status=? WHERE id=?", (status, active_id))
+                with self.subTest(status=status), self.assertRaisesRegex(ValueError, "视频已在队列中"):
+                    queue.task_action(failed_id, "retry")
+            with sqlite3.connect(path) as connection:
+                connection.execute("UPDATE queue_tasks SET platform='instagram', status='pending' WHERE id=?", (active_id,))
+            retried = queue.task_action(failed_id, "retry")["tasks"][-1]
+            self.assertEqual((retried["id"], retried["status"], retried["video_path"]), (failed_id, "pending", new_path))
+
+    def test_mixed_queue_preserves_photo_order_and_does_not_resolve_photo_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            photo = photo_task("图文")
+            video = {**task("mixed"), "video_path": photo["video_path"]}
+            dispatched, resolved = [], []
+            queue = PublishQueue(
+                path, lambda item: dispatched.append(item) or {}, interval_seconds=0,
+                video_path_resolver=lambda value: resolved.append(value) or value,
+            )
+            queue.enqueue([photo, video])
+            self.assertEqual(resolved, [video["video_path"]])
+            staged = queue.control("resume", "headless")
+            self.assertEqual(resolved, [video["video_path"]] * 2)
+            self.assertEqual(staged["tasks"][0]["photo_paths"], photo["photo_paths"])
+            self.assertEqual(staged["tasks"][0]["photo_title"], photo["photo_title"])
+            queue._execute_next()
+            queue._execute_next()
+
+            self.assertEqual(resolved, [video["video_path"]] * 3)
+            self.assertEqual([item["content_type"] for item in dispatched], ["photo", "video"])
+            self.assertEqual([item["execution_mode"] for item in dispatched], ["headless", "headless"])
+            self.assertEqual(dispatched[0]["photo_paths"], photo["photo_paths"])
+            self.assertEqual(dispatched[0]["video_path"], photo["video_path"])
+            self.assertEqual(queue.payload()["counts"], {"published": 2})
+            with self.assertRaisesRegex(ValueError, "图文已发布，不能重复入队"):
+                queue.enqueue([photo])
+            self.assertEqual(len(queue.enqueue([video])), 1)
+
+    def test_rejects_duplicate_photo_group_independent_of_video_type(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            queue = PublishQueue(Path(directory) / "queue.sqlite3", lambda item: {})
+            queue.enqueue([photo_task("重复")])
+
+            with self.assertRaisesRegex(ValueError, "图文已在队列中"):
+                queue.enqueue([photo_task("重复")])
+            self.assertEqual(queue.payload()["counts"], {"pending": 1})
+
+    def test_failed_photo_retry_cannot_duplicate_a_pending_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            queue = PublishQueue(path, lambda item: {})
+            photo = photo_task("重试")
+            failed_id = queue.enqueue([photo])[0]
+            with sqlite3.connect(path) as connection:
+                connection.execute("UPDATE queue_tasks SET status='failed' WHERE id=?", (failed_id,))
+            pending_id = queue.enqueue([photo])[0]
+
+            with self.assertRaisesRegex(ValueError, "图文已在队列中"):
+                queue.task_action(failed_id, "retry")
+            queue.task_action(pending_id, "cancel")
+            payload = queue.task_action(failed_id, "retry")
+            self.assertEqual(payload["tasks"][-1]["status"], "pending")
+            self.assertEqual(payload["tasks"][-1]["execution_mode_override"], "visible")
+
+    def test_existing_queue_migrates_photo_fields_as_video_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            queue = PublishQueue(path, lambda item: {})
+            task_id = queue.enqueue([task("legacy-video")])[0]
+            with sqlite3.connect(path) as connection:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(queue_tasks)")}
+                for column in ("content_type", "photo_paths", "photo_title"):
+                    if column in columns:
+                        connection.execute(f"ALTER TABLE queue_tasks DROP COLUMN {column}")
+
+            row = PublishQueue(path, lambda item: {}).payload()["tasks"][0]
+
+            self.assertEqual(row["id"], task_id)
+            self.assertEqual((row["content_type"], row["photo_paths"], row["photo_title"]), ("video", [], ""))
+
+    def test_uncertain_photo_pauses_queue_without_allowing_explicit_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            def execute(_item):
+                raise RuntimeError("图文发布后没有返回成功状态")
+
+            queue = PublishQueue(Path(directory) / "queue.sqlite3", execute, interval_seconds=0)
+            photo_id, _video_id = queue.enqueue([photo_task("待核对"), task("wait")])
+            queue.control("resume")
+            queue._execute_next()
+            queue._execute_next()
+
+            payload = queue.payload()
+            self.assertTrue(payload["paused"])
+            self.assertEqual(payload["counts"], {"needs_review": 1, "pending": 1})
+            with self.assertRaisesRegex(ValueError, "不能直接重试"):
+                queue.task_action(photo_id, "retry")
+            with self.assertRaisesRegex(ValueError, "图文发布结果待核对，不能再次入队"):
+                queue.enqueue([photo_task("待核对")])
+            queue.task_action(photo_id, "cancel")
+            self.assertEqual(len(queue.enqueue([photo_task("待核对")])), 1)
+
     def test_product_link_choice_is_saved_and_forwarded(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             calls = []
@@ -60,6 +392,56 @@ class PublishQueueTest(unittest.TestCase):
             queue.enqueue([queued])
 
             self.assertTrue(queue.payload()["tasks"][0]["attach_product"])
+
+    def test_publish_persists_skipped_hashtags_without_changing_status(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            skipped = ["#测试标签", "#five"]
+            queue = PublishQueue(
+                path,
+                lambda item: {"skipped_hashtags": skipped} if item["video_name"] == "with-skips.mp4" else {},
+                interval_seconds=0,
+            )
+            queue.enqueue([task("with-skips"), task("no-skips")])
+            queue.control("resume")
+            queue._execute_next()
+            queue._execute_next()
+
+            payload = PublishQueue(path, lambda item: {}).payload()
+
+            self.assertEqual(payload["counts"].get("published"), 2)
+            self.assertEqual([row["skipped_hashtags"] for row in payload["tasks"]], [skipped, []])
+
+    def test_existing_queue_migrates_skipped_hashtags_as_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            queue = PublishQueue(path, lambda item: {})
+            task_id = queue.enqueue([task("legacy")])[0]
+            with sqlite3.connect(path) as connection:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(queue_tasks)")}
+                if "skipped_hashtags" in columns:
+                    connection.execute("ALTER TABLE queue_tasks DROP COLUMN skipped_hashtags")
+
+            row = PublishQueue(path, lambda item: {}).payload()["tasks"][0]
+
+            self.assertEqual(row["id"], task_id)
+            self.assertEqual(row["skipped_hashtags"], [])
+
+    def test_retry_clears_skipped_hashtags(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            queue = PublishQueue(path, lambda item: {})
+            task_id = queue.enqueue([task("retry-skips")])[0]
+            with sqlite3.connect(path) as connection:
+                connection.execute(
+                    "UPDATE queue_tasks SET status='needs_review', skipped_hashtags=? WHERE id=?",
+                    ('["#stale"]', task_id),
+                )
+
+            row = queue.task_action(task_id, "retry")["tasks"][0]
+
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["skipped_hashtags"], [])
 
     def test_closes_profile_after_last_consecutive_task(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

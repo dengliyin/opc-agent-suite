@@ -11,6 +11,7 @@ const state = {
   lastTerminalCatalogJobKey: "",
   pollingJobs: false,
   showArchived: false,
+  materialType: "all",
   expansionMode: "",
   expandedProducts: new Set(),
   expandedCountries: new Set(),
@@ -19,12 +20,18 @@ const state = {
   scriptTextLoading: new Set(),
 };
 
-const API_BASE = window.AGENT_API_BASE || "/api";
+const BASE_PROVIDER = (window.AGENT_API_BASE || "/omni/api").split("/")[1].replace(/^hybrid-/, "");
+const CONTENT_LINE = new URLSearchParams(window.location.search).get("content_line") === "hybrid" || window.location.pathname.startsWith("/hybrid-") ? "hybrid" : "pure_ai";
+const API_BASE = CONTENT_LINE === "hybrid" ? `/hybrid-${BASE_PROVIDER}/api` : (window.AGENT_API_BASE || "/api");
+const MATERIAL_TYPES = ["all", "混剪-钩子", "混剪-CTA"];
+const requestedMaterialType = new URLSearchParams(window.location.search).get("material_type");
+state.materialType = CONTENT_LINE === "hybrid" && MATERIAL_TYPES.includes(requestedMaterialType) ? requestedMaterialType : "all";
 const PROVIDERS = [
   { key: "omni", label: "Omni" },
   { key: "grok", label: "Grok" },
-  { key: "hybrid-omni", label: "混剪 Omni" },
-];
+  { key: "seedance", label: "Seedance" },
+  { key: "minimax", label: "MiniMax" },
+].map((provider) => ({ ...provider, key: CONTENT_LINE === "hybrid" ? `hybrid-${provider.key}` : provider.key }));
 const DEFAULT_SCRIPT_CONCURRENCY_CHOICES = [1, 2, 3, 5, 8, 12, 16, 20];
 
 const $ = (selector) => document.querySelector(selector);
@@ -213,7 +220,7 @@ function renderCatalog() {
   ensureInitialExpansion(visibleScripts);
   renderArchiveControls();
   const runningContexts = currentJobContexts();
-  const summary = state.catalog?.summary;
+  const summary = CONTENT_LINE === "hybrid" && state.materialType !== "all" ? materialCatalogSummary(scripts) : state.catalog?.summary;
   if (summary) {
     const exported = Number(summary.exported_scripts || 0);
     const videoScripts = Number(summary.video_scripts || 0);
@@ -222,7 +229,8 @@ function renderCatalog() {
     const scanState = state.catalog?.scan_state || {};
     const scanText = ` · 本次检查 ${Number(scanState.scanned || 0)} · 复用冷数据 ${Number(scanState.cold_reused || 0)}`;
     const modeText = state.showArchived ? "归档" : "任务";
-    $("#summaryLine").textContent = `${summary.products} 产品 · ${summary.scripts} 脚本 · ${summary.segments} 片段 · 有视频 ${videoScripts} · 完整模式完成 ${fullModeCompleted} · 已导出 ${exported} · 已导出但视频已清理 ${cleanedExported}${scanText} · ${modeText}已选 ${state.selectedScriptPaths.size}`;
+    const materialText = CONTENT_LINE === "hybrid" ? `${state.materialType === "all" ? "全部类型" : state.materialType.replace("混剪-", "")} · ` : "";
+    $("#summaryLine").textContent = `${materialText}${summary.products} 产品 · ${summary.scripts} 脚本 · ${summary.segments} 片段 · 有视频 ${videoScripts} · 完整模式完成 ${fullModeCompleted} · 已导出 ${exported} · 已导出但视频已清理 ${cleanedExported}${scanText} · ${modeText}已选 ${state.selectedScriptPaths.size}`;
   }
 
   const list = $("#scriptList");
@@ -388,6 +396,7 @@ function renderScriptCard(script, scripts, runningContexts, scriptStatuses) {
   const storyboards = segments.filter((segment) => segment.storyboard_exists).length;
   const staleStoryboards = segments.filter((segment) => segment.storyboard_stale).length;
   const videos = segments.filter((segment) => segment.video_exists).length;
+  const staleVideos = segments.filter((segment) => segment.video_stale).length;
   const complete = isScriptComplete(script);
   const exported = isScriptExported(script);
   const references = script.reference_images || [];
@@ -402,6 +411,9 @@ function renderScriptCard(script, scripts, runningContexts, scriptStatuses) {
   const runningBadge = running ? `<span class="chip running-badge">${escapeHtml(currentContextLabel(runningContext))}</span>` : "";
   const feedbackBadge = feedback ? renderScriptFeedbackBadge(feedback) : "";
   const completeBadge = complete ? `<span class="chip ok">完整模式完成</span>` : script.has_video ? `<span class="chip ok">有视频</span>` : "";
+  const freshnessBadge = script.adaptation_stale
+    ? `<span class="chip warn" title="${escapeHtml(script.stale_reason || "")}">原脚本已更新，需重新适配</span>`
+    : script.generation_stale ? `<span class="chip warn">适配脚本已更新，需重新生成</span>` : "";
   const exportedBadge = exported ? `<span class="chip exported-chip">已导出</span>` : "";
   const archiveStatusBadge = exported && script.media_cleaned
     ? `<span class="chip warn">已清理</span>`
@@ -411,7 +423,7 @@ function renderScriptCard(script, scripts, runningContexts, scriptStatuses) {
   return `
     <div class="script-item ${index === state.selectedIndex ? "active" : ""} ${checked ? "checked" : ""} ${running ? "running-now" : ""} ${exported ? "exported" : ""} ${feedback ? `feedback-${feedback.status}` : ""}" data-index="${index}" data-path="${escapeHtml(script.md_path)}" role="button" tabindex="0">
       <label class="script-check" title="${exported ? "勾选恢复生成" : "勾选执行/导出"}">
-        <input class="script-select" type="checkbox" data-path="${escapeHtml(script.md_path)}" ${checked ? "checked" : ""} />
+        <input class="script-select" type="checkbox" data-path="${escapeHtml(script.md_path)}" ${checked ? "checked" : ""} ${script.adaptation_stale ? 'disabled title="原脚本已更新，请先重新适配"' : ""} />
       </label>
       <div class="script-body">
         <div class="script-name">${escapeHtml(script.md_name)}</div>
@@ -421,6 +433,7 @@ function renderScriptCard(script, scripts, runningContexts, scriptStatuses) {
           ${exportedBadge}
           ${archiveStatusBadge}
           ${completeBadge}
+          ${freshnessBadge}
           <span class="chip ${refClass}">${refLabel}</span>
           <span class="chip">${segments.length} 片段</span>
           <span class="chip ${characters === segments.length ? "ok" : "warn"}">人物 ${characters}/${segments.length}</span>
@@ -428,18 +441,54 @@ function renderScriptCard(script, scripts, runningContexts, scriptStatuses) {
           <span class="chip ${storyboards === segments.length ? "ok" : "warn"}">故事 ${storyboards}/${segments.length}</span>
           ${staleStoryboards ? `<span class="chip warn">故事需重做 ${staleStoryboards}</span>` : ""}
           <span class="chip ${videos === segments.length ? "ok" : "warn"}">视频 ${videos}/${segments.length}</span>
+          ${staleVideos ? `<span class="chip warn">视频需重做 ${staleVideos}</span>` : ""}
         </div>
       </div>
     </div>
   `;
 }
 
+function scriptMatchesMaterialType(script) {
+  return CONTENT_LINE !== "hybrid" || state.materialType === "all" || script?.script_type === state.materialType;
+}
+
+function materialScopedScripts(scripts) {
+  return (scripts || []).filter(scriptMatchesMaterialType);
+}
+
+function materialCatalogSummary(scripts) {
+  const scoped = materialScopedScripts(scripts);
+  return {
+    products: new Set(scoped.map((script) => script.product_name)).size,
+    scripts: scoped.length,
+    segments: scoped.reduce((total, script) => total + (script.segments || []).length, 0),
+    video_scripts: scoped.filter((script) => script.has_video).length,
+    full_mode_completed_scripts: scoped.filter(isScriptComplete).length,
+    exported_scripts: scoped.filter(isScriptExported).length,
+    cleaned_exported_scripts: scoped.filter((script) => script.exported && script.media_cleaned).length,
+  };
+}
+
 function visibleCatalogScripts(scripts) {
-  return (scripts || []).filter((script) => state.showArchived ? isScriptExported(script) : !isScriptExported(script));
+  return materialScopedScripts(scripts).filter((script) => state.showArchived ? isScriptExported(script) : !isScriptExported(script));
+}
+
+function changeMaterialType(value) {
+  state.materialType = CONTENT_LINE === "hybrid" && MATERIAL_TYPES.includes(value) ? value : "all";
+  const url = new URL(window.location.href);
+  url.searchParams.set("material_type", state.materialType);
+  window.history.replaceState(null, "", url);
+  state.selectedScriptPaths.clear();
+  state.selectedIndex = -1;
+  state.expansionMode = "";
+  render();
 }
 
 function ensureSelectedScriptVisible(scripts, visibleScripts) {
-  if (!visibleScripts.length) return;
+  if (!visibleScripts.length) {
+    state.selectedIndex = -1;
+    return;
+  }
   const current = scripts[state.selectedIndex];
   if (current && visibleScripts.some((script) => script.md_path === current.md_path)) return;
   state.selectedIndex = scripts.findIndex((script) => script.md_path === visibleScripts[0].md_path);
@@ -453,7 +502,7 @@ function selectedVisibleScript(visibleScripts) {
 }
 
 function expansionModeKey() {
-  return `${API_BASE}:${state.showArchived ? "archive" : "active"}`;
+  return `${API_BASE}:${state.materialType}:${state.showArchived ? "archive" : "active"}`;
 }
 
 function ensureInitialExpansion(visibleScripts) {
@@ -640,6 +689,7 @@ function renderSegments() {
   $("#selectedMeta").textContent = script.md_name;
   const runningContext = contextForScript(script, currentJobContexts());
   const selectedScriptIsRunning = Boolean(runningContext);
+  const showSeedanceReference = ["seedance", "minimax"].includes(state.config?.workflow);
   const rows = script.segments
     .map((segment) => {
       const reuse = segment.reuses_character ? `<span class="chip">复用 ${segment.referenced_character_index || 1}</span>` : "";
@@ -655,9 +705,10 @@ function renderSegments() {
       return `
         <tr class="${runningSegment ? "running-segment" : ""}">
           <td class="segment-index">片段 ${segment.index} ${runningChip}<span class="muted">· ${escapeHtml(timeRange)}</span></td>
-          <td${activeCell("characters")}><div class="asset-cell">${renderAsset(segment.character_exists, segment.character_url, "人物图", segment.character_stale ? (segment.character_stale_reason || "需重做") : missingMediaLabel, segment.character_path)}${reuse}</div></td>
+          ${showSeedanceReference ? `<td title="原图仅供查看和提取拍摄质感文字，不上传给人物生图模型"><div class="asset-cell">${renderAsset(segment.source_reference_exists, segment.source_reference_url, "查看质感来源图", "缺少参考图")}</div></td>` : ""}
+          <td${activeCell("characters")}><div class="asset-cell">${renderAsset(segment.character_exists, segment.character_url, showSeedanceReference ? "角色参考板" : "人物图", segment.character_stale ? (segment.character_stale_reason || "需重做") : missingMediaLabel, segment.character_path)}${reuse}</div></td>
           <td${activeCell("storyboards")}><div class="asset-cell">${renderAsset(segment.storyboard_exists, segment.storyboard_url, "故事版", segment.storyboard_stale ? (segment.storyboard_stale_reason || "需重做") : missingMediaLabel, segment.storyboard_path)}</div></td>
-          <td${activeCell("videos")}><div class="asset-cell">${renderAsset(segment.video_exists, segment.video_url, state.config?.video_label || "视频", missingMediaLabel, segment.video_path)}</div></td>
+          <td${activeCell("videos")}><div class="asset-cell">${renderAsset(segment.video_exists, segment.video_url, state.config?.video_label || "视频", segment.video_stale ? (segment.video_stale_reason || "需重新生成") : missingMediaLabel, segment.video_path)}</div></td>
         </tr>
       `;
     })
@@ -668,7 +719,8 @@ function renderSegments() {
       <thead>
         <tr>
           <th class="segment-index">片段</th>
-          <th>人物图</th>
+          ${showSeedanceReference ? "<th>原片拍摄质感来源</th>" : ""}
+          <th>${showSeedanceReference ? "角色参考板" : "人物图"}</th>
           <th>故事版</th>
           <th>视频</th>
         </tr>
@@ -680,10 +732,12 @@ function renderSegments() {
 
 function renderAsset(exists, url, label, missingLabel = "未生成", path = "") {
   if (!exists || !url) {
+    const compactLabel = missingLabel.startsWith("原脚本已更新") ? "需重新适配"
+      : missingLabel.startsWith("适配脚本已更新") ? "需重新生成" : missingLabel;
     const deleteButton = path && missingLabel !== "未生成" && missingLabel !== "已清理"
       ? `<button class="asset-delete-button inline" type="button" data-delete-asset-path="${escapeHtml(path)}" data-delete-asset-label="${escapeHtml(label)}" title="删除${escapeHtml(label)}">删除</button>`
       : "";
-    return `<span class="chip warn" title="${escapeHtml(missingLabel)}">${escapeHtml(missingLabel)}</span>${deleteButton}`;
+    return `<span class="chip warn" title="${escapeHtml(missingLabel)}">${escapeHtml(compactLabel)}</span>${deleteButton}`;
   }
   const deleteButton = path
     ? `<button class="asset-delete-button" type="button" data-delete-asset-path="${escapeHtml(path)}" data-delete-asset-label="${escapeHtml(label)}" title="删除${escapeHtml(label)}">删除</button>`
@@ -740,7 +794,8 @@ async function handleArtifactDeleteClick(event) {
   const path = button.dataset.deleteAssetPath;
   const label = button.dataset.deleteAssetLabel || "资源";
   if (!path) return;
-  const ok = confirm(`确定删除这个${label}吗？\n\n${path}`);
+  const companionNote = label === "角色参考板" ? "\n\n将同步删除本片段的独立角色图和角色索引；不会删除原片真实感参考图。" : "";
+  const ok = confirm(`确定删除这个${label}吗？\n\n${path}${companionNote}`);
   if (!ok) return;
   button.disabled = true;
   try {
@@ -1157,6 +1212,7 @@ function selectedScript() {
 }
 
 function isScriptComplete(script) {
+  if (script?.adaptation_stale) return false;
   if (script?.full_mode_complete !== undefined) return Boolean(script.full_mode_complete);
   if (script?.complete !== undefined) return Boolean(script.complete);
   const segments = script?.segments || [];
@@ -1164,6 +1220,7 @@ function isScriptComplete(script) {
 }
 
 function isScriptVideoComplete(script) {
+  if (script?.adaptation_stale) return false;
   const segments = script?.segments || [];
   return Boolean(segments.length) && segments.every((segment) => segment.video_exists);
 }
@@ -1173,11 +1230,11 @@ function isScriptExported(script) {
 }
 
 function isScriptRunnable(script) {
-  return script && !isScriptExported(script);
+  return script && !isScriptExported(script) && !script.adaptation_stale;
 }
 
 function isScriptSelectable(script) {
-  if (!script) return false;
+  if (!script || !scriptMatchesMaterialType(script)) return false;
   return state.showArchived ? isScriptExported(script) : isScriptRunnable(script);
 }
 
@@ -1185,7 +1242,7 @@ async function runStage(stage) {
   setRunButtonsDisabled(true);
   try {
     const overwrite = stage === "repair" ? false : $("#overwriteToggle").checked;
-    const available = new Set((state.catalog?.scripts || []).filter(isScriptRunnable).map((script) => script.md_path));
+    const available = new Set(materialScopedScripts(state.catalog?.scripts || []).filter(isScriptRunnable).map((script) => script.md_path));
     const scriptPaths = Array.from(state.selectedScriptPaths).filter((path) => available.has(path));
     if (!scriptPaths.length) {
       alert("请先勾选要执行的未导出脚本");
@@ -1194,27 +1251,41 @@ async function runStage(stage) {
     const selectedScripts = (state.catalog?.scripts || []).filter((script) => scriptPaths.includes(script.md_path));
     const selectedProducts = [...new Set(selectedScripts.map((script) => script.product_name))];
     const referenceImages = {};
-    if (stage !== "characters") {
-      for (const productName of selectedProducts) {
-        const script = selectedScripts.find((item) => item.product_name === productName);
-        const references = script?.reference_images || [];
-        if (!references.length) {
-          alert(`${productName} 缺少产品参考图`);
-          return;
-        }
-        const selectedReference = state.selectedReferenceByProduct.get(productName);
-        if (references.length > 1 && !selectedReference) {
-          state.expandedProducts.add(productExpansionKey(productName));
-          render();
-          alert(`${productName} 有 ${references.length} 张产品参考图，请先选择本批脚本使用的 SKU`);
-          return;
-        }
-        referenceImages[productName] = selectedReference || references[0].path;
+    const sourceReferenceSegments = {};
+    for (const productName of selectedProducts) {
+      const script = selectedScripts.find((item) => item.product_name === productName);
+      const references = script?.reference_images || [];
+      if (!references.length) {
+        alert(`${productName} 缺少产品参考图`);
+        return;
+      }
+      const selectedReference = state.selectedReferenceByProduct.get(productName);
+      if (references.length > 1 && !selectedReference) {
+        state.expandedProducts.add(productExpansionKey(productName));
+        render();
+        alert(`${productName} 有 ${references.length} 张产品参考图，请先选择本批脚本使用的 SKU`);
+        return;
+      }
+      referenceImages[productName] = selectedReference || references[0].path;
+    }
+    if (["seedance", "minimax"].includes(state.config?.workflow) && $("#batchSourceReferenceToggle")?.checked) {
+      for (const script of selectedScripts) {
+        const segmentIndices = (script.segments || [])
+          .filter((segment) => segment.source_reference_exists)
+          .map((segment) => Number(segment.index));
+        if (segmentIndices.length) sourceReferenceSegments[script.md_path] = segmentIndices;
       }
     }
     const job = await api("/run", {
       method: "POST",
-      body: JSON.stringify({ stage, overwrite, script_paths: scriptPaths, script_concurrency: selectedScriptConcurrency(), reference_images: referenceImages }),
+      body: JSON.stringify({
+        stage,
+        overwrite,
+        script_paths: scriptPaths,
+        script_concurrency: selectedScriptConcurrency(),
+        reference_images: referenceImages,
+        source_reference_segments: sourceReferenceSegments,
+      }),
     });
     state.activeJobId = job.id;
     await refreshAll(true);
@@ -1256,13 +1327,13 @@ async function exportSelectedCompleted() {
   const scriptByPath = new Map(scripts.map((script) => [script.md_path, script]));
   const exportablePaths = Array.from(state.selectedScriptPaths).filter((path) => {
     const script = scriptByPath.get(path);
-    return script && !isScriptExported(script) && isScriptVideoComplete(script);
+    return script && scriptMatchesMaterialType(script) && !isScriptExported(script) && isScriptVideoComplete(script);
   });
   if (!exportablePaths.length) {
     alert("当前没有勾选“所有片段视频已生成且未导出”的脚本");
     return;
   }
-  const hybridDelivery = state.config?.workflow === "hybrid_omni";
+  const hybridDelivery = state.config?.content_line === "hybrid";
   const actionLabel = "导出";
   const description = hybridDelivery
     ? "脚本和图片会复制到交付归档，视频会移动到交付归档；AI 实拍混剪会直接读取归档视频"
@@ -1290,12 +1361,12 @@ async function exportSelectedCompleted() {
 async function restoreSelectedArchived() {
   const scripts = state.catalog?.scripts || [];
   const scriptByPath = new Map(scripts.map((script) => [script.md_path, script]));
-  const restorePaths = Array.from(state.selectedScriptPaths).filter((path) => isScriptExported(scriptByPath.get(path)));
+  const restorePaths = Array.from(state.selectedScriptPaths).filter((path) => scriptMatchesMaterialType(scriptByPath.get(path)) && isScriptExported(scriptByPath.get(path)));
   if (!restorePaths.length) {
     alert("当前没有勾选已导出的归档脚本");
     return;
   }
-  const hybridDelivery = state.config?.workflow === "hybrid_omni";
+  const hybridDelivery = state.config?.content_line === "hybrid";
   const description = hybridDelivery
     ? "将清除交付记录与归档副本，并把仍存在的归档视频移回 05AI片段"
     : "脚本和图片会移回原脚本目录；视频默认不搬回";
@@ -1333,7 +1404,7 @@ async function deleteSelectedScripts() {
   const scriptByPath = new Map(scripts.map((script) => [script.md_path, script]));
   const deletePaths = Array.from(state.selectedScriptPaths).filter((path) => {
     const script = scriptByPath.get(path);
-    return script && !isScriptExported(script);
+    return script && scriptMatchesMaterialType(script) && !isScriptExported(script);
   });
   if (!deletePaths.length) {
     alert("请先勾选要删除的未归档脚本");
@@ -1368,7 +1439,7 @@ async function deleteSelectedScripts() {
 async function deleteSelectedArchived() {
   const scripts = state.catalog?.scripts || [];
   const scriptByPath = new Map(scripts.map((script) => [script.md_path, script]));
-  const deletePaths = Array.from(state.selectedScriptPaths).filter((path) => isScriptExported(scriptByPath.get(path)));
+  const deletePaths = Array.from(state.selectedScriptPaths).filter((path) => scriptMatchesMaterialType(scriptByPath.get(path)) && isScriptExported(scriptByPath.get(path)));
   if (!deletePaths.length) {
     alert("请先勾选要永久删除的归档脚本");
     return;
@@ -1378,7 +1449,7 @@ async function deleteSelectedArchived() {
     .map((path) => `• ${scriptByPath.get(path)?.md_name || path}`)
     .join("\n");
   const remaining = deletePaths.length > 8 ? `\n• 另有 ${deletePaths.length - 8} 个归档脚本` : "";
-  const hybridDelivery = state.config?.workflow === "hybrid_omni";
+  const hybridDelivery = state.config?.content_line === "hybrid";
   const deleteRule = hybridDelivery
     ? "将删除 08混剪工作区/片段产出归档中的归档和 04适配脚本中的对应适配稿；保留 03复刻裂变脚本中的原始脚本，并将当前模型标记为“已淘汰”。"
     : "将删除 06合成工作区中的归档和 04适配脚本中的对应适配稿；保留 03产品脚本中的原始脚本，并将当前模型标记为“已淘汰”。";
@@ -1534,7 +1605,7 @@ $("#selectAllScriptsButton").addEventListener("click", () => {
   render();
 });
 $("#selectCompletedScriptsButton")?.addEventListener("click", () => {
-  const scripts = state.catalog?.scripts || [];
+  const scripts = materialScopedScripts(state.catalog?.scripts || []);
   state.selectedScriptPaths.clear();
   scripts
     .filter((script) => isScriptRunnable(script) && isScriptVideoComplete(script))
@@ -1561,6 +1632,27 @@ $$(".run-button").forEach((button) => {
 });
 $("#cancelButton")?.addEventListener("click", cancelActiveJob);
 document.addEventListener("click", handleArtifactDeleteClick);
+
+const contentLineControl = document.createElement("label");
+contentLineControl.className = "toggle concurrency-toggle";
+contentLineControl.innerHTML = '<span>内容线路</span><select aria-label="内容线路"><option value="pure_ai">纯 AI 视频</option><option value="hybrid">AI＋实拍混剪</option></select>';
+contentLineControl.querySelector("select").value = CONTENT_LINE;
+contentLineControl.querySelector("select").addEventListener("change", (event) => {
+  const url = new URL(window.location.href);
+  url.pathname = `/${BASE_PROVIDER}`;
+  url.searchParams.set("content_line", event.target.value);
+  if (event.target.value !== "hybrid") url.searchParams.delete("material_type");
+  window.location.assign(url);
+});
+document.querySelector(".topbar .toolbar")?.prepend(contentLineControl);
+if (CONTENT_LINE === "hybrid") {
+  const materialControl = document.createElement("label");
+  materialControl.className = "toggle concurrency-toggle";
+  materialControl.innerHTML = '<span>片段类型</span><select aria-label="混剪类型"><option value="all">全部</option><option value="混剪-钩子">钩子</option><option value="混剪-CTA">CTA</option></select>';
+  materialControl.querySelector("select").value = state.materialType;
+  materialControl.querySelector("select").addEventListener("change", (event) => changeMaterialType(event.target.value));
+  contentLineControl.after(materialControl);
+}
 
 refreshAll().catch((error) => {
   alert(`初始化失败：${error.message}`);

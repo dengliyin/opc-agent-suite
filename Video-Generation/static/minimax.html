@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MiniMax 片段产出智能体</title>
+    <link rel="stylesheet" href="/styles.css?v=minimax-agent-20261104" />
+    <link rel="stylesheet" href="/opc-theme.css?v=20260828-contrast1" />
+  </head>
+  <body class="opc-agent">
+    <div class="app-shell">
+      <header class="topbar">
+        <div>
+          <h1>MiniMax 片段产出智能体</h1>
+          <div id="configLine" class="config-line"></div>
+          <div id="globalAgentStatus" class="global-agent-status"></div>
+        </div>
+        <div class="toolbar">
+          <a class="button secondary nav-link opc-home-link" href="http://127.0.0.1:8888/">控制台</a>
+          <a class="button secondary nav-link" href="/">入口</a>
+          <label class="toggle" title="已有图片不会因升级自动重做；要替换旧人物图，请勾选并运行功能1，会产生新的图片调用费用"><input id="overwriteToggle" type="checkbox" /><span>强制重跑</span></label>
+          <label class="toggle concurrency-toggle"><span>脚本并发</span><select id="concurrencySelect" aria-label="脚本并发数"></select></label>
+          <button id="refreshButton" class="button secondary" type="button">增量扫描</button>
+          <button id="fullRefreshButton" class="button secondary" type="button">强制完整校验</button>
+          <button id="cancelButton" class="button danger" type="button" disabled>停止任务</button>
+          <button data-stage="characters" class="button secondary run-button" type="button" title="按角色 ID 分别生成独立人物图，再自动拼板并编号；新人物依据脚本设计，后续用自己的角色图保持身份；原片只提取拍摄质感文字，不把原图传给生图模型；每个新角色一次图片调用">功能1 按角色生成人物图</button>
+          <button data-stage="storyboards" class="button secondary run-button" type="button">功能2 生成故事版图</button>
+          <button data-stage="videos" class="button secondary run-button" type="button" title="故事版图 + 当前Segment镜头脚本，按脚本生成4-15秒视频">功能3 故事版图 → MiniMax视频</button>
+          <label class="toggle batch-source-reference-toggle" title="勾选后，本批已选脚本按原视频 ID 匹配人物参考图.png，使用全局“视频解析模型”提取光线、纹理、噪点等文字并缓存；原人物的脸、体型、服装和场景不传给生图模型；不勾选则不分析原图">
+            <input id="batchSourceReferenceToggle" type="checkbox" />
+            <span>本批提取原片拍摄质感</span>
+          </label>
+          <button data-stage="direct_videos" class="button secondary run-button" type="button" title="产品图 + 已编号的角色参考板 + 当前Segment镜头脚本；按角色 ID 匹配人物，编号和格线不进入成片">功能4 产品图+人物图 → MiniMax视频</button>
+          <button data-stage="smart" class="button primary run-button" type="button">一键完整流程（1→2→3）</button>
+        </div>
+      </header>
+      <main class="workspace">
+        <section class="panel product-panel">
+          <div class="panel-heading"><h2>产品脚本</h2><div class="heading-actions">
+            <span id="summaryLine" class="muted"></span>
+            <button id="selectCompletedScriptsButton" class="mini-button" type="button">选有视频</button>
+            <button id="exportSelectedButton" class="mini-button primary-mini" type="button">导出已选</button>
+            <button id="restoreSelectedButton" class="mini-button primary-mini" type="button" hidden>恢复生成</button>
+            <button id="archiveToggleButton" class="mini-button" type="button">查看归档</button>
+            <button id="selectAllScriptsButton" class="mini-button" type="button">全选</button>
+            <button id="clearScriptSelectionButton" class="mini-button" type="button">清空</button>
+            <button id="deleteSelectedScriptsButton" class="mini-button danger-mini" type="button">删除所选</button>
+          </div></div>
+          <div id="scriptList" class="script-list"></div>
+        </section>
+        <section class="panel segment-panel">
+          <div class="segment-status"><div class="panel-heading"><h2 id="selectedTitle">片段状态</h2><span id="selectedMeta" class="muted"></span></div><div id="segmentTable" class="segment-table"></div></div>
+          <div class="script-preview"><div class="script-preview-heading"><h3>脚本文本</h3><span id="scriptPreviewMeta" class="muted"></span></div><pre id="scriptPreviewContent" class="script-preview-content">请选择脚本</pre></div>
+        </section>
+        <aside class="side-column"><section class="panel"><div class="panel-heading"><h2>任务日志</h2><span id="jobState" class="muted"></span></div><div id="jobProgress" class="progress"><span></span></div><div id="jobLogs" class="log-list"></div></section></aside>
+      </main>
+    </div>
+    <script>window.AGENT_API_BASE = "/minimax/api";</script>
+    <script src="/app.js?v=realism-text-only-20261110"></script>
+  </body>
+</html>

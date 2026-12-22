@@ -10,6 +10,43 @@ from finished_video_manager import web
 
 
 class FinishedVideoScanTest(unittest.TestCase):
+    def test_scan_and_cached_overlay_isolate_platforms_across_path_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            first = root / "P1" / "one.mp4"
+            second = root / "P1" / "two.mp4"
+            first.parent.mkdir()
+            first.touch()
+            second.touch()
+            old = {"status": "published", "video_path": "/archive/P1/one.mp4"}
+            facebook = {"status": "published", "video_path": str(first), "platform": "facebook"}
+            instagram = {"status": "published", "video_path": str(second), "platform": "instagram"}
+            records = [old, facebook, instagram, {**instagram, "status": "failed", "platform": "tiktok"}]
+            with patch.object(web, "FINISHED_VIDEO_ROOT", root):
+                first_video, second_video = web.scan_finished_videos({}, records)
+            self.assertEqual(first_video["published_platforms"], ["facebook", "tiktok"])
+            self.assertEqual(first_video["published_record"], old)
+            self.assertEqual(second_video["published_platforms"], ["instagram"])
+            self.assertFalse(second_video["published"])  # A legacy TikTok client may still select it.
+
+            with patch.object(web, "load_publish_records", return_value=[old]):
+                fresh = web.overlay_live_publish_state({"videos": [first_video, second_video]})
+            self.assertEqual([v["published_platforms"] for v in fresh["videos"]], [["tiktok"], []])
+            self.assertTrue(fresh["videos"][0]["published"])
+            self.assertEqual(first_video["published_platforms"], ["facebook", "tiktok"])
+
+    def test_unconnected_platforms_cannot_reach_tiktok_even_in_a_mixed_batch(self) -> None:
+        with patch.object(web, "list_bitbrowser_profiles") as profiles, patch.object(web, "publish_tiktok_video") as publish:
+            for platform in ("typo", None):
+                with self.subTest(platform=platform):
+                    for payload in ({"platform": platform}, {"tasks": [{"platform": "tiktok"}, {"platform": platform}]}):
+                        with self.assertRaisesRegex(ValueError, "尚未接通|不支持"):
+                            web.build_queue_tasks({"tasks": [{}], "profile_id": "unused", **payload})
+                    with self.assertRaisesRegex(ValueError, "尚未接通|不支持"):
+                        web.run_tiktok_publish_locked({"platform": platform})
+            profiles.assert_not_called()
+            publish.assert_not_called()
+
     def test_cached_video_publish_status_uses_live_records(self) -> None:
         current_path = Path("/vault/成品视频/P1/demo.mp4")
         legacy_path = Path("/old-vault/成品视频/P1/demo.mp4")

@@ -14,6 +14,8 @@ import warnings
 from datetime import datetime
 from pathlib import Path
 
+from opc_shared.script_provenance import write_adaptation_provenance
+
 from opc_engine.core.config_store import load_app_config
 from opc_engine.core.project_assets import (
     ensure_project_dirs,
@@ -181,7 +183,7 @@ def safe_name(value):
 def parse_script_filename(value):
     stem = Path(str(value or "")).stem
     parts = [part for part in stem.split("-") if part]
-    if parts and parts[0].lower() in {"veo", "omni", "grok", "kling", "hailuo", "runway"} and len(parts) > 1:
+    if parts and parts[0].lower() in {"veo", "omni", "seedance", "minimax", "grok", "kling", "hailuo", "runway"} and len(parts) > 1:
         parts = parts[1:]
 
     result = {
@@ -287,6 +289,11 @@ def output_dir_for_stage(stage, config, anchor=""):
     if stage == "adapt":
         external_root = script_adaptation_output_root(config)
         if external_root:
+            if config.get("content_line") == "hybrid":
+                relative_dir = Path(str(config.get("script_adaptation_output_relative_dir") or ""))
+                if relative_dir.is_absolute() or ".." in relative_dir.parts or len(relative_dir.parts) < 2:
+                    raise ValueError("混剪适配输出缺少有效的类型与产品目录")
+                return external_root / relative_dir
             return external_root / product_folder_from_script(config, anchor)
     if stage == "metrics":
         return product_report_dir("data_attribution", config)
@@ -1262,7 +1269,7 @@ def build_local_adaptation_scaffold(input_path, source_text, target_model, segme
 def build_adaptation_prompt(config, source_text, target_model, segment_seconds, notes, input_path=None):
     prompt_template = get_script_adaptation_prompt(config)
     target_key = str(target_model).lower()
-    is_markdown_segment_model = target_key in {"omni", "grok"}
+    is_markdown_segment_model = target_key in {"omni", "seedance", "minimax", "grok"}
     source_for_prompt = sanitize_omni_script_text(source_text) if is_markdown_segment_model else source_text
     segment_count_note = ""
     duration = omni_source_duration_seconds(source_for_prompt)
@@ -1275,6 +1282,24 @@ def build_adaptation_prompt(config, source_text, target_model, segment_seconds, 
                 f"本次最多输出 {expected_count} 个 Segment，可以少于该数量，但不能超过。\n"
                 "不得因为动作、卖点、镜头或场景较多而超过这个最大段数。\n"
             )
+    elif target_key in {"seedance", "minimax"} and duration is not None:
+        model_label = "Seedance" if target_key == "seedance" else "Minimax"
+        expected_count = max(1, int(math.ceil((duration - 0.001) / 15.0)))
+        segment_lines = []
+        for index in range(expected_count):
+            segment_duration = min(15.0, duration - index * 15.0)
+            segment_lines.append(
+                f"Segment {index + 1}：00:00.000–{format_omni_time(segment_duration)}"
+            )
+        segment_count_note = (
+            f"\n{model_label} 分段硬性要求：\n"
+            f"原视频总时长约 {duration:.3f}s，必须输出 {expected_count} 个 Segment。\n"
+            "除最后一段外，每段必须正好承载 15 秒有效内容；最后一段只承载剩余内容，不补黑屏、不重复、不延长。\n"
+            "每个 Segment 都是独立生成任务，标题和内部镜头时间必须从 00:00.000 重新开始。\n"
+            "本次唯一正确的 Segment 标题时长为：\n- "
+            + "\n- ".join(segment_lines)
+            + "\n"
+        )
     elif target_key == "grok" and duration is not None:
         segment_count_note = (
             "\nGrok 分段时长硬性要求：\n"
@@ -1423,13 +1448,14 @@ def run_text_model(prompt, config, label):
 
 def run_adapt(config):
     input_path = resolve_path(config.get("script_adaptation_input_path"))
+    source_path = resolve_path(config.get("script_adaptation_source_path")) or input_path
     source_text = read_text(input_path)
     target_model = str(config.get("script_adaptation_target_model") or "veo").strip()
     segment_seconds = int(config.get("script_adaptation_segment_seconds") or 8)
     notes = str(config.get("script_adaptation_notes") or "").strip()
     prompt_template = get_script_adaptation_prompt(config)
 
-    if source_text and target_model.lower() in {"omni", "grok"}:
+    if source_text and target_model.lower() in {"omni", "seedance", "minimax", "grok"}:
         require_omni_source_structure(source_text)
 
     log("开始脚本适配")
@@ -1457,7 +1483,9 @@ def run_adapt(config):
         adaptation_prompt = build_adaptation_prompt(config, source_text, target_model, segment_seconds, notes, input_path)
         adapted_text, raw_response, endpoint_style = run_text_model(adaptation_prompt, config, "脚本适配")
         segments = split_script_into_segments(source_text, max_segments=80)
-        if target_model.lower() in {"omni", "grok"}:
+        if target_model.lower() in {"seedance", "minimax"}:
+            markdown = strip_outer_markdown_fence(adapted_text).strip() + "\n"
+        elif target_model.lower() in {"omni", "grok"}:
             markdown = sanitize_omni_output_markdown(strip_outer_markdown_fence(adapted_text)) + "\n"
         else:
             markdown = build_clean_adaptation_markdown(
@@ -1476,7 +1504,8 @@ def run_adapt(config):
                 "segments": segments,
             }
         )
-        write_outputs("adapt", stem, markdown, payload, config, write_json=False)
+        md_path = write_outputs("adapt", stem, markdown, payload, config, write_json=False)
+        write_adaptation_provenance(md_path, source_path, source_text)
         log("脚本适配完成，已生成完整 Markdown")
         return
 
@@ -1488,7 +1517,9 @@ def run_adapt(config):
     markdown, segments = build_local_adaptation_scaffold(input_path, source_text, target_model, segment_seconds, notes)
     payload["segments"] = segments
 
-    write_outputs("adapt", stem, markdown, payload, config, write_json=False)
+    md_path = write_outputs("adapt", stem, markdown, payload, config, write_json=False)
+    if input_path and source_text:
+        write_adaptation_provenance(md_path, source_path, source_text)
     log("脚本适配框架完成")
 
 

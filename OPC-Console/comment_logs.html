@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>评论执行日志 · OPC 控制台</title>
+<style>
+:root{color-scheme:dark;--muted:#9baabb;--line:#29313b}
+*{box-sizing:border-box}
+body{margin:0;background:#0c1016;color:#f3f5f7;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:960px;margin:auto;padding:28px clamp(14px,4vw,32px)}
+a,time,p{color:var(--muted)}a{text-decoration:none}a:hover{color:white}
+h1{font-size:30px;margin:18px 0 24px}
+article{border:1px solid var(--line);border-radius:16px;background:#141a22;margin-bottom:16px}
+header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+header,ul{padding:16px 20px}h2{font-size:17px;margin:0}time{font-size:13px}
+p{margin:0 20px 16px}#notice{margin-left:0}
+ul{display:flex;gap:8px 18px;flex-wrap:wrap;border-top:1px solid var(--line);list-style:none;margin:0;overflow-wrap:anywhere}
+li{color:#89b9ff}.warning{color:#ffc185}
+</style>
+<main>
+<a href="/comments">← 返回评论管理</a>
+<h1>评论执行日志</h1>
+<p id="notice" role="status">正在读取日志…</p>
+<div id="logs"></div>
+</main>
+<script>
+const logs=document.getElementById('logs'),notice=document.getElementById('notice');
+function add(parent,tag,text){
+  const node=document.createElement(tag);node.textContent=text;parent.append(node);return node;
+}
+async function load(){
+  try{
+    const response=await fetch('/api/comments/logs',{cache:'no-store'});
+    if(!response.ok)throw Error();
+    const {batches}=await response.json();
+    const cards=document.createDocumentFragment();
+    for(const b of batches){
+      const card=add(cards,'article',''),header=add(card,'header','');
+      const stage=b.interrupted?'执行中断':b.running?'正在执行'+(b.seq?' #'+b.seq:''):'处理结束';
+      const title=add(header,'h2','批次 '+b.id+' · '+stage+' · '+b.processed+'/'+b.total);
+      if(b.interrupted)title.className='warning';
+      add(header,'time','记录于 '+new Date(b.updated_at*1000).toLocaleString('zh-CN',{hour12:false}));
+      const c=b.counts;
+      add(card,'p','累计已完成 '+(c.done||0)+' · 已忽略 '+(c.ignored||0)+' · 未提交 '+(c.skipped||0)+' · 待核实 '+(c.uncertain||0));
+      if(b.windows.length){
+        const list=add(card,'ul','');
+        for(const line of b.windows){
+          const entry=add(list,'li',line);
+          if(!line.endsWith('窗口已关闭'))entry.className='warning';
+        }
+      }
+    }
+    logs.replaceChildren(cards);
+    notice.textContent=batches.length?'':'暂无执行日志';
+    if(batches.some(b=>b.running))setTimeout(load,2500);
+  }catch{
+    notice.textContent='日志读取失败，正在重试…';
+    setTimeout(load,5000);
+  }
+}
+load();
+</script>
+</html>

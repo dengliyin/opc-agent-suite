@@ -25,9 +25,14 @@ DEFAULT_VAULT_ROOT = Path(
 ).expanduser()
 DEFAULT_SCRIPT_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "04适配脚本" / "omni"
 DEFAULT_GROK_SCRIPT_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "04适配脚本" / "grok"
+DEFAULT_SEEDANCE_SCRIPT_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "04适配脚本" / "seedance"
+DEFAULT_MINIMAX_SCRIPT_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "04适配脚本" / "minimax"
+DEFAULT_SEEDANCE_SEGMENT_REFERENCE_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "02参考脚本分镜图"
 DEFAULT_REFERENCE_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "产品" / "产品底图"
 DEFAULT_VIDEO_OUTPUT_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "05AI片段" / "omni"
 DEFAULT_GROK_VIDEO_OUTPUT_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "05AI片段" / "grok"
+DEFAULT_SEEDANCE_VIDEO_OUTPUT_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "05AI片段" / "seedance"
+DEFAULT_MINIMAX_VIDEO_OUTPUT_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "05AI片段" / "minimax"
 DEFAULT_COMPLETED_SCRIPT_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "06合成工作区"
 DEFAULT_HYBRID_ROOT = DEFAULT_VAULT_ROOT / "wiki" / "视频" / "AI实拍混剪"
 DEFAULT_HYBRID_OMNI_SCRIPT_ROOT = DEFAULT_HYBRID_ROOT / "04适配脚本" / "omni"
@@ -117,7 +122,19 @@ class Settings:
     grok_retry_attempts: int = 3
     grok_retry_base_seconds: float = 10.0
     product_script_root: Path | None = None
+    segment_reference_root: Path | None = None
+    seedance_api_key: str = ""
+    seedance_base_url: str = "https://notoken.pro"
+    seedance_model: str = "seedance-2.0-mini"
+    minimax_api_key: str = ""
+    minimax_base_url: str = "https://zexapi.com"
+    minimax_model: str = "minimax-h3"
     workflow: str = "standard"
+    content_line: str = "pure_ai"
+
+    @property
+    def is_hybrid(self) -> bool:
+        return self.content_line == "hybrid" or self.workflow == "hybrid_omni"
 
     @property
     def image_generations_url(self) -> str:
@@ -158,6 +175,10 @@ class Settings:
 
     @property
     def provider_ready(self) -> bool:
+        if self.provider in {"seedance", "minimax"}:
+            if self.provider == "minimax":
+                return bool(self.minimax_api_key and self.otu_api_key)
+            return bool(self.seedance_api_key and self.otu_api_key)
         return bool(self.grok_api_key) if self.provider == "grok" else bool(self.otu_api_key)
 
     @property
@@ -174,6 +195,10 @@ class Settings:
             return f"{model} {self.function_video_resolution or self.grok_video_resolution} {self.function_video_aspect_ratio or self.grok_video_aspect_ratio}"
         if self.provider == "grok":
             return f"X v1.5 {self.grok_video_resolution} {self.grok_video_aspect_ratio}"
+        if self.provider == "seedance":
+            return f"{self.seedance_model} {self.function_video_resolution or '720p'} {self.function_video_aspect_ratio or '9:16'}"
+        if self.provider == "minimax":
+            return f"{self.minimax_model} 模型默认分辨率 {self.function_video_aspect_ratio or '9:16'}"
         return f"{self.omni_model} {self.video_size}"
 
     @property
@@ -182,13 +207,16 @@ class Settings:
 
     @property
     def allowed_artifact_roots(self) -> List[Path]:
-        return [
+        roots = [
             self.script_root.resolve(),
             self.reference_root.resolve(),
             self.video_output_root.resolve(),
             self.completed_script_root.resolve(),
             (self.video_output_root.parent / f"11{self.provider}完成脚本导出").resolve(),
         ]
+        if self.segment_reference_root is not None:
+            roots.append(self.segment_reference_root.resolve())
+        return roots
 
     @property
     def completed_script_root(self) -> Path:
@@ -199,7 +227,7 @@ class Settings:
         return pending_root / self.provider
 
     def secret_values(self) -> List[str]:
-        return [value for value in [self.otu_api_key, self.grok_api_key] if value]
+        return [value for value in [self.otu_api_key, self.grok_api_key, self.seedance_api_key, self.minimax_api_key] if value]
 
 
 def load_settings(provider: str = "omni") -> Settings:
@@ -324,6 +352,145 @@ def load_hybrid_omni_settings() -> Settings:
         video_output_root=video_output_root,
         completed_root=hybrid_root / "08混剪工作区" / "片段产出归档",
         workflow="hybrid_omni",
+        content_line="hybrid",
+    )
+
+
+def load_seedance_settings() -> Settings:
+    base = load_settings("omni")
+    image_profile = load_profile("seedance_image")
+    video_profile = load_profile("seedance_video")
+    derived_script_root = base.script_root.parent / "seedance"
+    derived_reference_root = base.script_root.parent.parent / "02参考脚本分镜图"
+    derived_video_output_root = base.video_output_root.parent / "seedance"
+    video_output_root = Path(
+        os.getenv("SEEDANCE_VIDEO_OUTPUT_ROOT", str(derived_video_output_root))
+    ).expanduser()
+    image_size = "720x1280" if image_profile["model"].lower() == "gpt-image-2.5" else base.image_size
+    return replace(
+        base,
+        provider="seedance",
+        provider_label="Seedance",
+        api_base_path="/seedance/api",
+        script_root=Path(
+            os.getenv("SEEDANCE_SCRIPT_ROOT", str(derived_script_root))
+        ).expanduser(),
+        segment_reference_root=Path(
+            os.getenv(
+                "SEEDANCE_SEGMENT_REFERENCE_ROOT",
+                str(derived_reference_root),
+            )
+        ).expanduser(),
+        video_output_root=video_output_root,
+        completed_root=Path(
+            os.getenv(
+                "VIDEO_ASSEMBLY_PENDING_ROOT",
+                str(video_output_root.parent.parent / "06合成工作区"),
+            )
+        ).expanduser(),
+        script_concurrency=_env_int("SEEDANCE_SCRIPT_CONCURRENCY", _env_int("SCRIPT_CONCURRENCY", 3)),
+        otu_api_key=image_profile["api_key"],
+        otu_base_url=image_profile["base_url"],
+        image_model=image_profile["model"],
+        image_fallback_models=[],
+        image_size=image_size,
+        character_image_size=os.getenv("SEEDANCE_CHARACTER_IMAGE_SIZE", image_size),
+        storyboard_image_size=os.getenv("SEEDANCE_STORYBOARD_IMAGE_SIZE", image_size),
+        character_api_model=_runtime_value(
+            "SEEDANCE_CHARACTER_API_MODEL", f"otu:{image_profile['model']}"
+        ),
+        storyboard_api_model=_runtime_value(
+            "SEEDANCE_STORYBOARD_API_MODEL", f"otu:{image_profile['model']}"
+        ),
+        video_api_model=_runtime_value(
+            "SEEDANCE_VIDEO_API_MODEL", f"seedance:{video_profile['model']}"
+        ),
+        function_video_aspect_ratio=os.getenv("SEEDANCE_FUNCTION_VIDEO_ASPECT_RATIO", "9:16"),
+        function_video_resolution=os.getenv("SEEDANCE_FUNCTION_VIDEO_RESOLUTION", "720p"),
+        function_video_duration=int(os.getenv("SEEDANCE_FUNCTION_VIDEO_DURATION", "15")),
+        seedance_api_key=video_profile["api_key"],
+        seedance_base_url=video_profile["base_url"],
+        seedance_model=video_profile["model"],
+        workflow="seedance",
+    )
+
+
+def load_minimax_settings() -> Settings:
+    base = load_settings("omni")
+    image_profile = load_profile("minimax_image")
+    video_profile = load_profile("minimax_video")
+    derived_script_root = base.script_root.parent / "minimax"
+    derived_reference_root = base.script_root.parent.parent / "02参考脚本分镜图"
+    derived_video_output_root = base.video_output_root.parent / "minimax"
+    video_output_root = Path(
+        os.getenv("MINIMAX_VIDEO_OUTPUT_ROOT", str(derived_video_output_root))
+    ).expanduser()
+    image_size = "720x1280" if image_profile["model"].lower() == "gpt-image-2.5" else base.image_size
+    return replace(
+        base,
+        provider="minimax",
+        provider_label="MiniMax",
+        api_base_path="/minimax/api",
+        script_root=Path(
+            os.getenv("MINIMAX_SCRIPT_ROOT", str(derived_script_root))
+        ).expanduser(),
+        segment_reference_root=Path(
+            os.getenv("MINIMAX_SEGMENT_REFERENCE_ROOT", str(derived_reference_root))
+        ).expanduser(),
+        video_output_root=video_output_root,
+        completed_root=Path(
+            os.getenv(
+                "VIDEO_ASSEMBLY_PENDING_ROOT",
+                str(video_output_root.parent.parent / "06合成工作区"),
+            )
+        ).expanduser(),
+        script_concurrency=_env_int("MINIMAX_SCRIPT_CONCURRENCY", _env_int("SCRIPT_CONCURRENCY", 3)),
+        otu_api_key=image_profile["api_key"],
+        otu_base_url=image_profile["base_url"],
+        image_model=image_profile["model"],
+        image_fallback_models=[],
+        image_size=image_size,
+        character_image_size=os.getenv("MINIMAX_CHARACTER_IMAGE_SIZE", image_size),
+        storyboard_image_size=os.getenv("MINIMAX_STORYBOARD_IMAGE_SIZE", image_size),
+        character_api_model=_runtime_value(
+            "MINIMAX_CHARACTER_API_MODEL", f"otu:{image_profile['model']}"
+        ),
+        storyboard_api_model=_runtime_value(
+            "MINIMAX_STORYBOARD_API_MODEL", f"otu:{image_profile['model']}"
+        ),
+        video_api_model=_runtime_value(
+            "MINIMAX_VIDEO_API_MODEL", f"minimax:{video_profile['model']}"
+        ),
+        function_video_aspect_ratio=os.getenv("MINIMAX_FUNCTION_VIDEO_ASPECT_RATIO", "9:16"),
+        function_video_resolution="",
+        function_video_duration=int(os.getenv("MINIMAX_FUNCTION_VIDEO_DURATION", "15")),
+        minimax_api_key=video_profile["api_key"],
+        minimax_base_url=video_profile["base_url"],
+        minimax_model=video_profile["model"],
+        workflow="minimax",
+    )
+
+
+def load_hybrid_settings(provider: str) -> Settings:
+    if provider == "omni":
+        return load_hybrid_omni_settings()
+    loaders = {"grok": lambda: load_settings("grok"), "seedance": load_seedance_settings, "minimax": load_minimax_settings}
+    if provider not in loaders:
+        raise ValueError(f"未知混剪 provider：{provider}")
+    base = loaders[provider]()
+    hybrid_root = Path(os.getenv("OPC_VAULT_ROOT", str(DEFAULT_VAULT_ROOT))) / "wiki" / "视频" / "AI实拍混剪"
+    ai_clip_root = Path(os.getenv("HYBRID_AI_CLIP_ROOT", str(hybrid_root / "05AI片段"))).expanduser()
+    prefix = f"HYBRID_{provider.upper()}"
+    return replace(
+        base,
+        provider_label=f"混剪 {base.provider_label}",
+        api_base_path=f"/hybrid-{provider}/api",
+        script_root=Path(os.getenv(f"{prefix}_SCRIPT_ROOT", str(hybrid_root / "04适配脚本" / provider))).expanduser(),
+        product_script_root=Path(os.getenv("HYBRID_SCRIPT_GENERATION_OUTPUT_ROOT", str(hybrid_root / "03复刻裂变脚本"))).expanduser(),
+        video_output_root=Path(os.getenv(f"{prefix}_VIDEO_OUTPUT_ROOT", str(ai_clip_root / provider))).expanduser(),
+        completed_root=Path(os.getenv("HYBRID_MIX_WORK_ROOT", str(hybrid_root / "08混剪工作区"))).expanduser() / "片段产出归档",
+        segment_reference_root=Path(os.getenv(f"{prefix}_SEGMENT_REFERENCE_ROOT", str(hybrid_root / "02参考脚本分镜图"))).expanduser() if base.segment_reference_root is not None else None,
+        content_line="hybrid",
     )
 
 

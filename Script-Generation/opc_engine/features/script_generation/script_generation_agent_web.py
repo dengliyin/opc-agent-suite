@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import html
 import io
 import json
@@ -39,7 +40,10 @@ from opc_engine.features.script_generation.generate_product_script import (
     ROOT,
     SHARED_MODEL_SETTINGS_PATH,
     apply_cli_overrides,
+    content_line,
     get_api_key,
+    get_prompt_template,
+    get_mutation_prompt_template,
     get_reference_path,
     has_direct_file_inputs,
     load_script_generation_config,
@@ -50,7 +54,6 @@ from opc_engine.features.script_generation.generate_product_script import (
     run_script_pipeline,
     write_script_outputs,
 )
-from opc_engine.core.project_assets import infer_source_id, product_project_root
 
 
 HOST = "127.0.0.1"
@@ -72,6 +75,9 @@ SCRIPT_OUTPUT_SOURCE_ROOT = Path(
         str(VAULT_ROOT / "wiki" / "视频" / "纯AI视频" / "03产品脚本"),
     )
 ).expanduser()
+HYBRID_INPUT_ROOT = Path(os.environ.get("HYBRID_SCRIPT_GENERATION_INPUT_ROOT", VAULT_ROOT / "wiki" / "视频" / "AI实拍混剪" / "02解析脚本")).expanduser()
+HYBRID_OUTPUT_ROOT = Path(os.environ.get("HYBRID_SCRIPT_GENERATION_OUTPUT_ROOT", VAULT_ROOT / "wiki" / "视频" / "AI实拍混剪" / "03复刻裂变脚本")).expanduser()
+MATERIAL_TYPES = ("混剪-钩子", "混剪-CTA")
 SCRIPT_MISTAKE_BOOK_SOURCE_ROOT = Path(
     os.environ.get(
         "SCRIPT_MISTAKE_BOOK_ROOT",
@@ -79,6 +85,8 @@ SCRIPT_MISTAKE_BOOK_SOURCE_ROOT = Path(
     )
 ).expanduser()
 INPUT_KEYS = (
+    "content_line",
+    "material_type",
     "script_product_document_path",
     "script_reference_script_path",
     "script_reference_analysis_path",
@@ -194,6 +202,62 @@ def output_dir_for_product(product_name: str) -> Path:
     return SCRIPT_OUTPUT_SOURCE_ROOT / (product_name.strip() or "未命名产品")
 
 
+def line_inputs_path(line: str) -> Path:
+    return LOCAL_INPUTS_PATH.with_name("inputs.hybrid.json") if line == "hybrid" else LOCAL_INPUTS_PATH
+
+
+def line_config(line: str) -> dict[str, Any]:
+    content_line({"content_line": line})
+    return load_script_generation_config(line) if line == "hybrid" else load_script_generation_config()
+
+
+def snapshot_namespace(line: str) -> str:
+    return "hybrid-script-generation" if line == "hybrid" else "script-generation"
+
+
+def hybrid_reference(path: str | Path) -> dict[str, str]:
+    reference = resolve_root_path(str(path))
+    try:
+        relative = reference.relative_to(HYBRID_INPUT_ROOT.resolve())
+    except ValueError as exc:
+        raise ValueError("混剪脚本必须位于 02解析脚本/<类型>/<产品名>/") from exc
+    if len(relative.parts) != 3 or relative.parts[0] not in MATERIAL_TYPES:
+        raise ValueError("混剪脚本目录必须是 02解析脚本/混剪-钩子|混剪-CTA/<产品名>/<脚本.md>")
+    return {"material_type": relative.parts[0], "product": relative.parts[1], "source": reference.stem}
+
+
+def hybrid_output_dir(reference: str | Path) -> Path:
+    info = hybrid_reference(reference)
+    return HYBRID_OUTPUT_ROOT / info["material_type"] / info["product"] / info["source"]
+
+
+def normalize_line_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
+    inputs = dict(inputs)
+    line = content_line(inputs)
+    inputs["content_line"] = line
+    if line == "hybrid":
+        reference = inputs.get("script_reference_script_path") or inputs.get("script_reference_analysis_path")
+        if reference:
+            info = hybrid_reference(reference)
+            if inputs.get("material_type") and inputs["material_type"] != info["material_type"]:
+                raise ValueError("所选混剪类型与参考脚本目录不一致")
+            product = inputs.get("script_product_document_path")
+            if product and product_name_from_path(product) != info["product"]:
+                raise ValueError("所选产品信息与混剪脚本的产品目录不一致")
+            inputs["material_type"] = info["material_type"]
+            inputs["output_dir"] = str(hybrid_output_dir(reference))
+        else:
+            inputs["output_dir"] = ""
+    else:
+        inputs["material_type"] = ""
+        reference = inputs.get("script_reference_script_path") or inputs.get("script_reference_analysis_path")
+        if reference and resolve_root_path(reference).is_relative_to(HYBRID_INPUT_ROOT.resolve()):
+            raise ValueError("混剪参考脚本请选择 AI＋实拍混剪线路")
+        if inputs.get("script_product_document_path"):
+            inputs["output_dir"] = str(output_dir_for_product(product_name_from_path(inputs["script_product_document_path"])))
+    return inputs
+
+
 def mistake_book_for_product(product_name: str) -> Path | None:
     direct = SCRIPT_MISTAKE_BOOK_SOURCE_ROOT / f"{product_name}.md"
     if direct.is_file():
@@ -248,6 +312,8 @@ def reference_output_status(
 
 def library_payload(config: dict[str, Any] | None = None) -> dict[str, Any]:
     config = config or load_script_generation_config()
+    line = content_line(config)
+    reference_root = HYBRID_INPUT_ROOT if line == "hybrid" else HOT_SCRIPT_SOURCE_ROOT
     selected_product = str(config.get("script_product_document_path") or "")
     selected_reference = str(config.get("script_reference_script_path") or config.get("script_reference_analysis_path") or "")
     products: list[dict[str, Any]] = []
@@ -264,9 +330,24 @@ def library_payload(config: dict[str, Any] | None = None) -> dict[str, Any]:
             }
         )
 
-    for path in iter_markdown_files(HOT_SCRIPT_SOURCE_ROOT):
+    for path in iter_markdown_files(reference_root):
+        if line == "hybrid":
+            try:
+                info = hybrid_reference(path)
+            except ValueError:
+                continue
+            root = hybrid_output_dir(path)
+            stems = {item.stem for item in root.glob("*.md")}
+            stems.update(item.name[:-len(".raw.json")] for item in root.glob("*.raw.json"))
+            references.append({
+                "name": path.name, "path": str(path), **info,
+                "output_dir": str(root),
+                "selected": bool(selected_reference and resolve_root_path(selected_reference) == path.resolve()),
+                "status": reference_output_status(info["product"], path, tuple(stems)),
+            })
+            continue
         try:
-            product_group = path.relative_to(HOT_SCRIPT_SOURCE_ROOT).parts[0]
+            product_group = path.relative_to(reference_root).parts[0]
         except (ValueError, IndexError):
             product_group = ""
         if product_group not in output_stems_by_product:
@@ -284,8 +365,8 @@ def library_payload(config: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "roots": {
             "product_info": PRODUCT_INFO_SOURCE_DIR.as_posix(),
-            "hot_scripts": HOT_SCRIPT_SOURCE_ROOT.as_posix(),
-            "script_outputs": SCRIPT_OUTPUT_SOURCE_ROOT.as_posix(),
+            "hot_scripts": reference_root.as_posix(),
+            "script_outputs": (HYBRID_OUTPUT_ROOT if line == "hybrid" else SCRIPT_OUTPUT_SOURCE_ROOT).as_posix(),
             "mistake_books": SCRIPT_MISTAKE_BOOK_SOURCE_ROOT.as_posix(),
         },
         "products": products,
@@ -294,18 +375,19 @@ def library_payload(config: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def cached_library_payload(config: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
+    namespace = snapshot_namespace(content_line(config))
     if refresh:
-        return refresh_snapshot("script-generation", "library", lambda: library_payload(config))
+        return refresh_snapshot(namespace, "library", lambda: library_payload(config))
     return cached_or_empty(
-        "script-generation",
+        namespace,
         "library",
         lambda: {"paths": {}, "products": [], "references": []},
     )
 
 
-def state_payload(refresh_library: bool = False) -> dict[str, Any]:
-    config = load_script_generation_config()
-    inputs = read_json_config(LOCAL_INPUTS_PATH)
+def state_payload(refresh_library: bool = False, line: str = "pure_ai") -> dict[str, Any]:
+    config = line_config(line)
+    inputs = read_json_config(line_inputs_path(line))
     model = read_json_config(SHARED_MODEL_SETTINGS_PATH)
     model.update(read_json_config(LOCAL_MODEL_SETTINGS_PATH))
     profile = load_profile("text")
@@ -344,20 +426,22 @@ def state_payload(refresh_library: bool = False) -> dict[str, Any]:
     safe_inputs["script_generation_prompt_path"] = display_path(prompt_path)
     safe_inputs["script_generation_mutation_prompt_path"] = display_path(mutation_prompt_path)
     safe_inputs["script_content_knowledge_base_path"] = knowledge_path.as_posix()
-    if product_path and not safe_inputs.get("output_dir"):
+    safe_inputs["content_line"] = line
+    if product_path and not safe_inputs.get("output_dir") and line == "pure_ai":
         safe_inputs["output_dir"] = output_dir_for_product(product_name_from_path(product_path)).as_posix()
 
     product_name = product_name_from_path(product_path) if product_path else ""
     mistake_path = mistake_book_for_product(product_name) if product_name else None
 
     return {
+        "content_line": line,
         "inputs": safe_inputs,
         "model": safe_model,
         "paths": {
             "feature_dir": display_path(FEATURE_DIR),
             "config_dir": display_path(RUNTIME_CONFIG_DIR),
             "bundled_config_dir": display_path(CONFIG_DIR),
-            "inputs": display_path(LOCAL_INPUTS_PATH),
+            "inputs": display_path(line_inputs_path(line)),
             "model_defaults": display_path(SHARED_MODEL_SETTINGS_PATH),
             "model_settings": display_path(LOCAL_MODEL_SETTINGS_PATH),
         },
@@ -386,6 +470,7 @@ def state_payload(refresh_library: bool = False) -> dict[str, Any]:
 
 def save_state(payload: dict[str, Any]) -> dict[str, Any]:
     migrate_legacy_local_configs()
+    line = content_line(payload)
     inputs: dict[str, Any] = {}
     for key in INPUT_KEYS:
         if key in payload:
@@ -401,6 +486,12 @@ def save_state(payload: dict[str, Any]) -> dict[str, Any]:
         inputs["script_reference_kind"] = "竞品视频拆解结果"
         inputs["script_reference_analysis_path"] = reference_path
         inputs["script_reference_script_path"] = ""
+
+    inputs = normalize_line_inputs({
+        **{key: value for key, value in read_json_config(line_inputs_path(line)).items() if key in INPUT_KEYS},
+        **inputs,
+        "content_line": line,
+    })
 
     local_model = read_json_config(LOCAL_MODEL_SETTINGS_PATH)
     for key in ("modelmesh_api_key", "modelmesh_base_url", "script_generation_model"):
@@ -440,9 +531,9 @@ def save_state(payload: dict[str, Any]) -> dict[str, Any]:
         inputs["script_content_knowledge_base_path"] = SCRIPT_MISTAKE_BOOK_SOURCE_ROOT.as_posix()
 
     selected_product_doc = str(inputs.get("script_product_document_path") or payload.get("script_product_document_path") or "").strip()
-    if selected_product_doc:
+    if selected_product_doc and line == "pure_ai":
         product_name = product_name_from_path(selected_product_doc)
-        inputs["output_dir"] = str(payload.get("output_dir") or output_dir_for_product(product_name).as_posix())
+        inputs["output_dir"] = output_dir_for_product(product_name).as_posix()
         inputs["product_project_slug"] = product_name
     inputs.setdefault("script_country", "不改变原脚本")
     inputs.setdefault("script_target_language", "不改变原脚本")
@@ -459,16 +550,20 @@ def save_state(payload: dict[str, Any]) -> dict[str, Any]:
     }
     merged_inputs = {
         key: value
-        for key, value in read_json_config(LOCAL_INPUTS_PATH).items()
+        for key, value in read_json_config(line_inputs_path(line)).items()
         if key in preserved_input_keys
     }
     merged_inputs.update({key: value for key, value in inputs.items() if value != "" or key in inputs})
-    write_json_file(LOCAL_INPUTS_PATH, merged_inputs, "脚本生成智能体本地输入配置。由可视化界面保存。")
+    merged_inputs["content_line"] = line
+    merged_inputs = normalize_line_inputs(merged_inputs)
+    write_json_file(line_inputs_path(line), merged_inputs, "脚本生成智能体本地输入配置。由可视化界面保存。")
     write_json_file(LOCAL_MODEL_SETTINGS_PATH, local_model, "脚本生成智能体本地模型配置与 API Key。请勿提交。")
-    return state_payload()
+    return state_payload() if line == "pure_ai" else state_payload(line=line)
 
 
 def import_markdown_file(payload: dict[str, Any]) -> dict[str, Any]:
+    if content_line(payload) == "hybrid":
+        raise ValueError("混剪线路请把参考脚本放入 02解析脚本/混剪-钩子或混剪-CTA/<产品名>/，扫描后选择")
     kind = str(payload.get("kind") or "").strip()
     if kind not in {"product_doc", "reference"}:
         raise ValueError("当前只支持导入产品文档或竞品参考")
@@ -511,12 +606,6 @@ def open_local_path(value: str) -> dict[str, str]:
     return {"path": display_path(path)}
 
 
-def add_unique_path(paths: list[Path], path: str | Path) -> None:
-    resolved = resolve_root_path(str(path))
-    if resolved not in paths:
-        paths.append(resolved)
-
-
 def format_file_size(size: int) -> str:
     if size < 1024:
         return f"{size} B"
@@ -534,38 +623,27 @@ def output_file_type(path: Path) -> tuple[str, str]:
 
 
 def script_output_roots(config: dict[str, Any]) -> list[Path]:
-    roots: list[Path] = []
-    configured_output = str(config.get("output_dir") or "").strip()
-    if configured_output:
-        add_unique_path(roots, configured_output)
-
-    product_doc = str(config.get("script_product_document_path") or "").strip()
-    if product_doc:
-        add_unique_path(roots, output_dir_for_product(product_name_from_path(product_doc)))
-
-    if product_project_ready(config):
-        project_root = product_project_root(config)
-        try:
-            reference_path = get_reference_path(config)
-            source_id = infer_source_id(reference_path)
-            add_unique_path(roots, project_root / "hot_sources" / source_id / "scripts")
-        except SystemExit:
-            pass
-
-        hot_sources_root = project_root / "hot_sources"
-        if hot_sources_root.exists():
-            for scripts_dir in sorted(hot_sources_root.glob("*/scripts")):
-                source_name = scripts_dir.parent.name
-                if scripts_dir.is_dir() and source_name.isdigit():
-                    add_unique_path(roots, scripts_dir)
-
-    add_unique_path(roots, FEATURE_DIR / "outputs")
-    return roots
+    product = str(config.get("script_product_document_path") or "").strip()
+    reference = str(config.get("script_reference_script_path") or config.get("script_reference_analysis_path") or "").strip()
+    if not product or not reference:
+        return []
+    config = normalize_line_inputs(config)
+    if content_line(config) == "hybrid":
+        return [hybrid_output_dir(reference)]
+    return [output_dir_for_product(product_name_from_path(product))]
 
 
-def list_script_outputs() -> dict[str, Any]:
-    config = load_script_generation_config()
+def output_cache_key(line: str, material_type: str, root: Path, reference: str) -> str:
+    identity = json.dumps([line, material_type, str(root.resolve()), str(resolve_root_path(reference))], ensure_ascii=False)
+    return "outputs-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+
+def list_script_outputs(line: str = "pure_ai", config: dict[str, Any] | None = None) -> dict[str, Any]:
+    config = config if config is not None else line_config(line)
     roots = script_output_roots(config)
+    reference = config.get("script_reference_script_path") or config.get("script_reference_analysis_path")
+    _country, author, source_id = reference_country_author_and_video_id(Path(reference)) if reference else ("", "", "")
+    identity = f"-{author}-{source_id}"
     outputs: list[dict[str, Any]] = []
     seen: set[Path] = set()
 
@@ -576,6 +654,8 @@ def list_script_outputs() -> dict[str, Any]:
             if not path.is_file():
                 continue
             if path.suffix.lower() != ".md":
+                continue
+            if identity not in path.stem or not path.name.startswith(("复刻-", "裂变-")):
                 continue
             resolved = path.resolve()
             if resolved in seen:
@@ -597,43 +677,65 @@ def list_script_outputs() -> dict[str, Any]:
             )
 
     outputs.sort(key=lambda item: float(item.get("mtime") or 0), reverse=True)
-    active_root = Path(outputs[0]["path"]).parent if outputs else (roots[0] if roots else FEATURE_DIR / "outputs")
+    active_root = Path(outputs[0]["path"]).parent if outputs else (roots[0] if roots else None)
     if outputs:
         active_root = resolve_root_path(str(active_root))
     return {
-        "root": display_path(active_root),
+        "root": display_path(active_root) if active_root else "",
         "roots": [display_path(root) for root in roots],
         "outputs": outputs[:120],
     }
 
 
-def cached_script_outputs(refresh: bool = False) -> dict[str, Any]:
+def cached_script_outputs(refresh: bool = False, line: str = "pure_ai", selection: dict[str, Any] | None = None) -> dict[str, Any]:
+    config = {**line_config(line), **(selection or {}), "content_line": line}
+    roots = script_output_roots(config)
+    if not roots:
+        return {"root": "", "roots": [], "outputs": []}
+    config = normalize_line_inputs(config)
+    reference = str(config.get("script_reference_script_path") or config.get("script_reference_analysis_path") or "")
+    key = output_cache_key(line, str(config.get("material_type") or ""), roots[0], reference)
+    namespace = snapshot_namespace(line)
     if refresh:
-        return refresh_snapshot("script-generation", "outputs", list_script_outputs)
-    return cached_or_empty("script-generation", "outputs", lambda: {"root": "", "roots": [], "outputs": []})
+        return refresh_snapshot(namespace, key, lambda: list_script_outputs(line, config))
+    return cached_or_empty(namespace, key, lambda: {"root": display_path(roots[0]), "roots": [display_path(roots[0])], "outputs": []})
 
 
-def _remove_deleted_outputs_from_indexes(deleted_paths: list[Path]) -> None:
+def _remove_deleted_outputs_from_indexes(deleted_paths: list[Path], line: str = "pure_ai", references: list[str] | None = None) -> None:
     deleted = {str(path.resolve()) for path in deleted_paths}
-    outputs_snapshot = load_snapshot("script-generation", "outputs")
-    if outputs_snapshot:
+    namespace = snapshot_namespace(line)
+    keys = []
+    for reference in references or []:
+        if line == "hybrid":
+            material_type = hybrid_reference(reference)["material_type"]
+            root = hybrid_output_dir(reference)
+        else:
+            material_type = ""
+            product = resolve_root_path(reference).relative_to(HOT_SCRIPT_SOURCE_ROOT.resolve()).parts[0]
+            root = output_dir_for_product(product)
+        keys.append(output_cache_key(line, material_type, root, reference))
+    for key in keys:
+        outputs_snapshot = load_snapshot(namespace, key)
+        if not outputs_snapshot:
+            continue
         payload = dict(outputs_snapshot["payload"])
         payload["outputs"] = [
             item
             for item in payload.get("outputs", [])
             if str(resolve_root_path(str(item.get("path") or ""))) not in deleted
         ]
-        save_snapshot("script-generation", "outputs", payload)
+        save_snapshot(namespace, key, payload)
 
 
-def clear_mutation_outputs_for_references(reference_paths: list[str], *, running: bool) -> dict[str, Any]:
+def clear_mutation_outputs_for_references(reference_paths: list[str], *, running: bool, line: str = "pure_ai") -> dict[str, Any]:
+    content_line({"content_line": line})
     if running:
         raise ValueError("当前有脚本正在生成或排队，请等待任务完成后再删除")
     requested = [str(path or "").strip() for path in reference_paths if str(path or "").strip()]
     if not requested:
         raise ValueError("请先勾选要清除裂变脚本的爆款参考脚本")
 
-    reference_root = HOT_SCRIPT_SOURCE_ROOT.resolve()
+    reference_root = (HYBRID_INPUT_ROOT if line == "hybrid" else HOT_SCRIPT_SOURCE_ROOT).resolve()
     identities_by_product: dict[str, set[str]] = {}
     references_by_identity: dict[tuple[str, str], set[str]] = {}
     selected_references: list[str] = []
@@ -646,7 +748,7 @@ def clear_mutation_outputs_for_references(reference_paths: list[str], *, running
         if len(relative.parts) < 2 or reference.suffix.lower() != ".md" or not reference.is_file():
             raise ValueError("所选爆款参考脚本不存在或不是 Markdown 文件")
         _country, author, source_id = reference_country_author_and_video_id(reference)
-        product_name = relative.parts[0]
+        product_name = str(hybrid_output_dir(reference)) if line == "hybrid" else relative.parts[0]
         identity = f"-{author}-{source_id}"
         identities_by_product.setdefault(product_name, set()).add(identity)
         selected_references.append(str(reference))
@@ -655,7 +757,7 @@ def clear_mutation_outputs_for_references(reference_paths: list[str], *, running
     targets: list[Path] = []
     matched_references: set[str] = set()
     for product_name, identities in identities_by_product.items():
-        product_root = output_dir_for_product(product_name)
+        product_root = Path(product_name) if line == "hybrid" else output_dir_for_product(product_name)
         if not product_root.is_dir():
             continue
         for target in product_root.glob("裂变-*.md"):
@@ -676,7 +778,7 @@ def clear_mutation_outputs_for_references(reference_paths: list[str], *, running
             failed.append({"path": str(target), "error": str(exc)})
 
     if deleted:
-        _remove_deleted_outputs_from_indexes(deleted)
+        _remove_deleted_outputs_from_indexes(deleted, line, selected_references)
     return {
         "deleted": [str(path) for path in deleted],
         "skipped": [path for path in selected_references if path not in matched_references],
@@ -747,7 +849,7 @@ class GenerationJob:
                 "tasks": [
                     {
                         key: task.get(key)
-                        for key in ("id", "status", "title", "dry_run", "created_at", "started_at", "finished_at", "error")
+                        for key in ("id", "status", "title", "content_line", "material_type", "dry_run", "created_at", "started_at", "finished_at", "error")
                     }
                     for task in sorted(self.tasks.values(), key=lambda item: int(item.get("id") or 0), reverse=True)[:30]
                 ],
@@ -758,6 +860,7 @@ class GenerationJob:
             }
 
     def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        line = content_line(payload)
         reference_value = str(
             payload.get("script_reference_script_path")
             or payload.get("script_reference_analysis_path")
@@ -768,7 +871,19 @@ class GenerationJob:
         reference_path = resolve_root_path(reference_value)
         if reference_path.suffix.lower() != ".md" or not reference_path.is_file():
             raise ValueError("爆款参考文件无效或不存在，请重新选择 Markdown 文件")
+        config = line_config(line)
+        payload = normalize_line_inputs({**config, **payload, "content_line": line})
         save_state(payload)
+        profile = load_profile("text")
+        payload.update({
+            "modelmesh_base_url": profile["base_url"],
+            "script_generation_model": profile["model"],
+            "modelmesh_api_key": profile["api_key"],
+            "script_generation_prompt_snapshot": get_prompt_template(config),
+            "script_generation_mutation_prompt_snapshot": get_mutation_prompt_template(config),
+        })
+        if line == "pure_ai" and not payload.get("output_dir") and payload.get("script_product_document_path"):
+            payload["output_dir"] = str(output_dir_for_product(product_name_from_path(payload["script_product_document_path"])))
         with self.lock:
             task_id = self.next_id
             self.next_id += 1
@@ -777,6 +892,8 @@ class GenerationJob:
                 "payload": dict(payload),
                 "status": "queued",
                 "title": self._task_title(payload),
+                "content_line": line,
+                "material_type": payload.get("material_type", ""),
                 "dry_run": bool(payload.get("dry_run")),
                 "created_at": time.time(),
                 "started_at": 0.0,
@@ -794,7 +911,8 @@ class GenerationJob:
     def _task_title(self, payload: dict[str, Any]) -> str:
         reference = Path(str(payload.get("script_reference_script_path") or payload.get("script_reference_analysis_path") or "")).name
         stage = "Dry-run" if payload.get("dry_run") else ("裂变" if str(payload.get("script_enable_mutation_rewrite") or "").lower() in {"1", "true", "yes", "on", "是", "启用"} else "复刻")
-        return f"{stage} · {reference or '未选择脚本'}"
+        line_label = "纯 AI" if content_line(payload) == "pure_ai" else str(payload.get("material_type") or "AI＋实拍混剪")
+        return f"{line_label} · {stage} · {reference or '未选择脚本'}"
 
     def _schedule(self) -> None:
         while True:
@@ -852,13 +970,16 @@ class GenerationJob:
         inputs_payload = {
             key: value
             for key, value in payload.items()
-            if key in INPUT_KEYS or key in {"product_project_slug", "product_profile_path", "product_project_root"}
+            if key in INPUT_KEYS or key in {"product_project_slug", "product_profile_path", "product_project_root", "script_generation_prompt_snapshot", "script_generation_mutation_prompt_snapshot"}
         }
         write_json_file(temp_inputs_path, inputs_payload, "脚本生成队列任务临时输入配置。")
         command = self._subprocess_command(payload)
         env = os.environ.copy()
         env["SCRIPT_GENERATION_INPUTS_PATH"] = str(temp_inputs_path)
         env["PYTHONUNBUFFERED"] = "1"
+        for field, suffix in (("modelmesh_base_url", "BASE_URL"), ("script_generation_model", "MODEL"), ("modelmesh_api_key", "API_KEY")):
+            if payload.get(field):
+                env[f"OPC_RUNTIME_TEXT_{suffix}"] = str(payload[field])
         self._append_task_log(task_id, "执行命令: " + " ".join(command))
         outputs: list[dict[str, str]] = []
         try:
@@ -1662,6 +1783,7 @@ HTML_PAGE = r"""<!doctype html>
       </div>
     </div>
     <div class="bar">
+      <select id="contentLine" aria-label="内容线路" style="width:160px"><option value="pure_ai">纯 AI 视频</option><option value="hybrid">AI＋实拍混剪</option></select>
       <span id="apiChip" class="chip">API Key</span>
       <button id="openPromptBtn">复刻提示词</button>
       <button id="openMutationPromptBtn">裂变提示词</button>
@@ -1673,6 +1795,7 @@ HTML_PAGE = r"""<!doctype html>
     <aside class="stack">
       <section class="panel task-panel">
         <h2>任务输入</h2>
+        <div id="materialTypeRow" hidden><label>混剪片段类型</label><select id="materialType"><option value="混剪-钩子">钩子</option><option value="混剪-CTA">CTA</option></select></div>
         <label>产品信息库</label>
         <select id="productSelect"></select>
         <input id="productDoc" type="hidden" />
@@ -1778,6 +1901,8 @@ HTML_PAGE = r"""<!doctype html>
     const selectedCleanupReferencePaths = new Set();
     let library = {products: [], references: [], roots: {}};
     let currentFiles = {};
+    let activeLine = new URLSearchParams(location.search).get('content_line') === 'hybrid' ? 'hybrid' : 'pure_ai';
+    function lineUrl(path) { return `${path}${path.includes('?') ? '&' : '?'}content_line=${activeLine}`; }
     const COUNTRY_OPTIONS = [
       ['不改变原脚本', '不改变原脚本'],
       ['美国', '美国 (US)'],
@@ -1910,6 +2035,10 @@ HTML_PAGE = r"""<!doctype html>
     }
 
     function outputDirForProduct(path) {
+      if (activeLine === 'hybrid') {
+        const reference = (library.references || []).find(item => item.path === $('referencePath').value);
+        return reference ? reference.output_dir : '';
+      }
       const product = productNameFromPath(path);
       const root = (library.roots && library.roots.script_outputs) || '__SCRIPT_OUTPUT_SOURCE_ROOT__';
       return product ? `${root}/${product}` : '';
@@ -1955,14 +2084,14 @@ HTML_PAGE = r"""<!doctype html>
       const hint = $('mutationSourceHint');
       const path = expectedClonePath();
       if (!$('enableMutation').checked) {
-        hint.innerHTML = '未勾选裂变：已有复刻稿会直接复用，不再重复调用模型；勾选后则基于复刻稿生成独立裂变文件，每批最多 3 条。';
+        hint.innerHTML = '未勾选裂变：每次重新复刻，校验通过后覆盖对应复刻稿；勾选后只读取已确认的复刻稿生成裂变文件，每批最多 3 条。';
         return;
       }
       if (!path) {
         hint.innerHTML = '<strong>裂变母稿：</strong>请先选择产品和爆款脚本。';
         return;
       }
-      hint.innerHTML = `<strong>裂变母稿：</strong>${fileLabel(path)}<span class="path">${path}</span><span class="path">如果这个文件不存在，生成时会先自动复刻该国家版本，再继续裂变。</span>`;
+      hint.innerHTML = `<strong>裂变母稿：</strong>${fileLabel(path)}<span class="path">${path}</span><span class="path">裂变只读取已确认的复刻稿；如果文件不存在，请先取消勾选“是否裂变”并生成复刻稿。</span>`;
     }
 
     function renderLibrary() {
@@ -1984,15 +2113,18 @@ HTML_PAGE = r"""<!doctype html>
       const productName = productNameFromPath(selectedProductPath);
       return (library.references || []).filter(item => {
         if (!productName) return false;
-        return item.product === productName;
+        return item.product === productName && (activeLine !== 'hybrid' || item.material_type === $('materialType').value);
       });
     }
 
     function selectReference(path) {
       $('referencePath').value = path || '';
+      if (activeLine === 'hybrid') $('outputDir').value = outputDirForProduct($('productDoc').value);
       updateDropState('reference', $('referencePath').value, 0);
       renderReferenceList();
       updateMutationSourceHint();
+      resetOutputs();
+      refreshOutputs();
     }
 
     function updateMutationCleanupControls(refs) {
@@ -2082,7 +2214,7 @@ HTML_PAGE = r"""<!doctype html>
       try {
         const result = await api('/api/mutations', {
           method: 'DELETE',
-          body: JSON.stringify({reference_paths: referencePaths}),
+          body: JSON.stringify({reference_paths: referencePaths, content_line: activeLine}),
         });
         selectedCleanupReferencePaths.clear();
         const failed = Number((result.failed || []).length);
@@ -2147,7 +2279,7 @@ HTML_PAGE = r"""<!doctype html>
         const text = await file.text();
         const data = await api('/api/import', {
           method: 'POST',
-          body: JSON.stringify({kind, filename: file.name, text})
+          body: JSON.stringify({kind, filename: file.name, text, content_line: activeLine})
         });
         if (data.state) renderState(data.state);
         await refreshOutputs();
@@ -2170,6 +2302,8 @@ HTML_PAGE = r"""<!doctype html>
       const referencePath = $('referencePath').value.trim();
       const productDoc = $('productDoc').value.trim();
       return {
+        content_line: activeLine,
+        material_type: activeLine === 'hybrid' ? $('materialType').value : '',
         script_product_document_path: productDoc,
         reference_mode: 'script',
         reference_path: referencePath,
@@ -2200,6 +2334,9 @@ HTML_PAGE = r"""<!doctype html>
       const inputs = data.inputs || {};
       const model = data.model || {};
       library = data.library || library;
+      $('contentLine').value = activeLine;
+      $('materialTypeRow').hidden = activeLine !== 'hybrid';
+      $('materialType').value = inputs.material_type || '混剪-钩子';
       $('productDoc').value = inputs.script_product_document_path || '';
       $('referencePath').value = inputs.script_reference_script_path || inputs.script_reference_analysis_path || '';
       $('scriptCountry').value = normalizeOptionValue(inputs.script_country, COUNTRY_ALIASES, COUNTRY_OPTIONS);
@@ -2221,7 +2358,9 @@ HTML_PAGE = r"""<!doctype html>
     }
 
     async function loadState() {
-      const data = await api('/api/config');
+      const requestedLine = activeLine;
+      const data = await api(lineUrl('/api/config'));
+      if (requestedLine !== activeLine) return;
       renderState(data);
       await refreshJob();
       await refreshOutputs();
@@ -2275,13 +2414,32 @@ HTML_PAGE = r"""<!doctype html>
 
     async function refreshOutputs(scan=false) {
       try {
-        const data = await api(scan ? '/api/outputs?refresh=1' : '/api/outputs');
+        const selection = outputSelection();
+        const key = JSON.stringify(selection);
+        const query = new URLSearchParams({...selection, refresh: scan ? '1' : '0'});
+        const data = await api(`/api/outputs?${query}`);
+        if (key !== JSON.stringify(outputSelection())) return;
         outputRoot = data.root || '';
         $('outputRoot').textContent = outputRoot ? `输出区：${outputRoot}` : '输出区未确定';
         renderOutputs(data.outputs || []);
       } catch (err) {
         $('outputRoot').textContent = err.message || String(err);
       }
+    }
+
+    function outputSelection() {
+      return {
+        content_line: activeLine,
+        material_type: activeLine === 'hybrid' ? $('materialType').value : '',
+        product_path: $('productDoc').value.trim(),
+        reference_path: $('referencePath').value.trim()
+      };
+    }
+
+    function resetOutputs() {
+      outputRoot = '';
+      $('outputRoot').textContent = '请选择脚本并扫描当前输出目录';
+      renderOutputs([]);
     }
 
     function renderOutputs(items) {
@@ -2364,7 +2522,29 @@ HTML_PAGE = r"""<!doctype html>
     $('clearMutationsBtn').onclick = clearSelectedMutations;
     $('openOutputRootBtn').onclick = openOutputRoot;
     $('openReferenceBtn').onclick = openSelectedReference;
-    $('refreshScriptsBtn').onclick = async () => renderState(await api('/api/config?refresh=1'));
+    $('refreshScriptsBtn').onclick = async () => {
+      const requestedLine = activeLine;
+      const data = await api(lineUrl('/api/config?refresh=1'));
+      if (requestedLine === activeLine) renderState(data);
+    };
+    $('contentLine').onchange = async () => {
+      activeLine = $('contentLine').value;
+      history.replaceState(null, '', `?content_line=${activeLine}`);
+      selectedCleanupReferencePaths.clear();
+      library = {products: [], references: [], roots: {}};
+      resetOutputs();
+      await loadState();
+    };
+    $('materialType').onchange = () => {
+      $('referencePath').value = '';
+      $('outputDir').value = '';
+      selectedCleanupReferencePaths.clear();
+      renderReferenceList();
+      updateDropState('reference', '', 0);
+      updateMutationSourceHint();
+      resetOutputs();
+      refreshOutputs();
+    };
     $('openPromptBtn').onclick = () => openConfiguredFile('prompt');
     $('openMutationPromptBtn').onclick = () => openConfiguredFile('mutation_prompt');
     $('openMistakeBookBtn').onclick = () => openConfiguredFile('mistake_book');
@@ -2375,6 +2555,8 @@ HTML_PAGE = r"""<!doctype html>
       updateDropState('reference', '', 0);
       renderLibrary();
       updateMutationSourceHint();
+      resetOutputs();
+      refreshOutputs();
     });
     $('scriptCountry').addEventListener('change', updateMutationSourceHint);
     $('enableMutation').addEventListener('change', updateMutationSourceHint);
@@ -2400,12 +2582,22 @@ class ScriptGenerationWebHandler(BaseHTTPRequestHandler):
                 json_response(self, 200, {"status": "ok"})
             elif parsed.path == "/api/config":
                 query = urllib.parse.parse_qs(parsed.query)
-                json_response(self, 200, state_payload(query.get("refresh", [""])[0] == "1"))
+                line = content_line({"content_line": query.get("content_line", ["pure_ai"])[0]})
+                json_response(self, 200, state_payload(query.get("refresh", [""])[0] == "1", line))
             elif parsed.path == "/api/job":
                 json_response(self, 200, JOB.snapshot())
             elif parsed.path == "/api/outputs":
-                query = urllib.parse.parse_qs(parsed.query)
-                json_response(self, 200, cached_script_outputs(query.get("refresh", [""])[0] == "1"))
+                query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                line = content_line({"content_line": query.get("content_line", ["pure_ai"])[0]})
+                selection = None
+                if "product_path" in query or "reference_path" in query:
+                    selection = {
+                        "script_product_document_path": query.get("product_path", [""])[0],
+                        "script_reference_script_path": query.get("reference_path", [""])[0],
+                        "script_reference_analysis_path": "",
+                        "material_type": query.get("material_type", [""])[0],
+                    }
+                json_response(self, 200, cached_script_outputs(query.get("refresh", [""])[0] == "1", line, selection))
             else:
                 json_response(self, 404, {"error": "Not found"})
         except Exception as exc:  # noqa: BLE001
@@ -2442,6 +2634,7 @@ class ScriptGenerationWebHandler(BaseHTTPRequestHandler):
                     clear_mutation_outputs_for_references(
                         reference_paths,
                         running=bool(JOB.snapshot().get("running")),
+                        line=content_line(payload),
                     ),
                 )
             else:

@@ -36,27 +36,23 @@ x-common-environment: &common-environment
   OPC_SCRIPT_ADAPTATION_AGENT_URL: http://script-adaptation:9994/
   OPC_VIDEO_OUTPUT_AGENT_URL: http://video-generation:9995/
   OPC_FINISHED_VIDEO_MANAGER_URL: http://finished-video-manager:9996/
-  OPC_PRODUCT_SCRIPT_REWRITE_URL: http://product-script-rewrite:9997/
-  OPC_HYBRID_SCRIPT_ADAPTATION_AGENT_URL: http://hybrid-script-adaptation:9999/
   OPC_HYBRID_VIDEO_MIXER_AGENT_URL: http://hybrid-video-mixer:10000/
-  OPC_HYBRID_SCRIPT_ANALYSIS_AGENT_URL: http://hybrid-script-analysis:10002/
-  OPC_HYBRID_SCRIPT_GENERATION_AGENT_URL: http://hybrid-script-generation:10003/
   OPC_HYBRID_AUDIO_GENERATION_AGENT_URL: http://hybrid-audio-generation:10004/
-  OPC_AUTO_PUBLISH_PIPELINE_URL: http://auto-publish-pipeline:10005/
   OPC_UNIFIED_SCRIPT_AGENT_URL: http://unified-script-agent:10006/
+  SEEDANCE_SCRIPT_ROOT: /vault/wiki/视频/纯AI视频/04适配脚本/seedance
+  SEEDANCE_SEGMENT_REFERENCE_ROOT: /vault/wiki/视频/纯AI视频/02参考脚本分镜图
+  SEEDANCE_VIDEO_OUTPUT_ROOT: /vault/wiki/视频/纯AI视频/05AI片段/seedance
+  MINIMAX_SCRIPT_ROOT: /vault/wiki/视频/纯AI视频/04适配脚本/minimax
+  MINIMAX_SEGMENT_REFERENCE_ROOT: /vault/wiki/视频/纯AI视频/02参考脚本分镜图
+  MINIMAX_VIDEO_OUTPUT_ROOT: /vault/wiki/视频/纯AI视频/05AI片段/minimax
   OPC_UPDATER_URL: http://opc-updater:18888
   OPC_VIDEO_TEARDOWN_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:9992/
   OPC_SCRIPT_PRODUCTION_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:9993/
   OPC_SCRIPT_ADAPTATION_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:9994/
   OPC_VIDEO_OUTPUT_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:9995/
   OPC_FINISHED_VIDEO_MANAGER_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:9996/
-  OPC_PRODUCT_SCRIPT_REWRITE_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:9997/
-  OPC_HYBRID_SCRIPT_ADAPTATION_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:9999/
   OPC_HYBRID_VIDEO_MIXER_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:10000/
-  OPC_HYBRID_SCRIPT_ANALYSIS_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:10002/
-  OPC_HYBRID_SCRIPT_GENERATION_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:10003/
   OPC_HYBRID_AUDIO_GENERATION_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:10004/
-  OPC_AUTO_PUBLISH_PIPELINE_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:10005/
   OPC_UNIFIED_SCRIPT_AGENT_URL_PUBLIC: http://${OPC_PUBLIC_HOST:-localhost}:10006/
 
 x-common-service: &common-service
@@ -122,13 +118,8 @@ services:
       - script-adaptation
       - video-generation
       - finished-video-manager
-      - product-script-rewrite
-      - hybrid-script-adaptation
       - hybrid-video-mixer
-      - hybrid-script-analysis
-      - hybrid-script-generation
       - hybrid-audio-generation
-      - auto-publish-pipeline
       - unified-script-agent
 
   script-analysis:
@@ -163,11 +154,12 @@ services:
       target: hyperframes
       args:
         SERVICE_DIR: Video-Generation
+        EXTRA_REQUIREMENTS: Video-Generation/assembly
         INSTALL_PLAYWRIGHT: "1"
         SYSTEM_PACKAGES: ffmpeg
     working_dir: /workspace/Video-Generation
     command: ["python", "-u", "-m", "uvicorn", "agent.app:app", "--host", "0.0.0.0", "--port", "9995"]
-    environment: {<<: *common-environment, SERVICE_PORT: "9995", HEALTH_PATH: /health, VIDEO_ASSEMBLY_WORK_ROOT: /assembly-work}
+    environment: {<<: *common-environment, SERVICE_PORT: "9995", HEALTH_PATH: /health, VIDEO_ASSEMBLY_WORK_ROOT: /assembly-work, VIDEO_ASSEMBLY_CAPTION_CACHE_ROOT: /assembly-work/caption-models}
     ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:9995:9995"]
     volumes:
       - "${OPC_VAULT_ROOT:?Set OPC_VAULT_ROOT in .env}:/vault"
@@ -182,29 +174,13 @@ services:
       args: {SERVICE_DIR: Finished-Video-Manager, INSTALL_PLAYWRIGHT: "1", SYSTEM_PACKAGES: ffmpeg}
     working_dir: /workspace/Finished-Video-Manager
     command: ["python", "-u", "-m", "finished_video_manager.web", "web", "--host", "0.0.0.0", "--port", "9996"]
-    environment: {<<: *common-environment, SERVICE_PORT: "9996", HEALTH_PATH: /health}
+    environment: {<<: *common-environment, SERVICE_PORT: "9996", HEALTH_PATH: /health, OPC_HOST_VAULT_ROOT: "${OPC_VAULT_ROOT:?Set OPC_VAULT_ROOT in .env}"}
     ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:9996:9996"]
     volumes:
       - "${OPC_VAULT_ROOT:?Set OPC_VAULT_ROOT in .env}:/vault"
       - "${OPC_DOCKER_DATA_ROOT:?Set OPC_DOCKER_DATA_ROOT in .env}/config:/config"
       - "${OPC_DOCKER_DATA_ROOT:?Set OPC_DOCKER_DATA_ROOT in .env}/finished-video-data:/workspace/Finished-Video-Manager/data"
       - ./Finished-Video-Manager/config:/workspace/Finished-Video-Manager/config
-
-  product-script-rewrite:
-    <<: *common-service
-    build: {context: ., args: {SERVICE_DIR: Product-Script-Rewrite}}
-    working_dir: /workspace/Product-Script-Rewrite
-    command: ["python", "-u", "-m", "product_script_rewrite.web", "--host", "0.0.0.0", "--port", "9997"]
-    environment: {<<: *common-environment, SERVICE_PORT: "9997", HEALTH_PATH: /health}
-    ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:9997:9997"]
-
-  hybrid-script-adaptation:
-    <<: *common-service
-    build: {context: ., args: {SERVICE_DIR: Hybrid-Script-Adaptation}}
-    working_dir: /workspace/Hybrid-Script-Adaptation/software/Hybrid-Script-Adaptation-app
-    command: ["python", "-u", "-m", "opc_engine.features.script_adaptation.script_adaptation_agent_web", "--host", "0.0.0.0", "--port", "9999"]
-    environment: {<<: *common-environment, SERVICE_PORT: "9999", HEALTH_PATH: /health}
-    ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:9999:9999"]
 
   hybrid-video-mixer:
     <<: *common-service
@@ -214,22 +190,6 @@ services:
     environment: {<<: *common-environment, SERVICE_PORT: "10000", HEALTH_PATH: /health}
     ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:10000:10000"]
 
-  hybrid-script-analysis:
-    <<: *common-service
-    build: {context: ., args: {SERVICE_DIR: Hybrid-Script-Analysis}}
-    working_dir: /workspace/Hybrid-Script-Analysis
-    command: ["python", "-u", "scripts/web_app.py", "--host", "0.0.0.0", "--port", "10002"]
-    environment: {<<: *common-environment, SERVICE_PORT: "10002", HEALTH_PATH: /health}
-    ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:10002:10002"]
-
-  hybrid-script-generation:
-    <<: *common-service
-    build: {context: ., args: {SERVICE_DIR: Hybrid-Script-Generation}}
-    working_dir: /workspace/Hybrid-Script-Generation
-    command: ["python", "-u", "-m", "opc_engine.features.script_generation.script_generation_agent_web", "--host", "0.0.0.0", "--port", "10003"]
-    environment: {<<: *common-environment, SERVICE_PORT: "10003", HEALTH_PATH: /health}
-    ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:10003:10003"]
-
   hybrid-audio-generation:
     <<: *common-service
     build: {context: ., args: {SERVICE_DIR: Hybrid-Audio-Generation, SYSTEM_PACKAGES: "espeak-ng libsndfile1"}}
@@ -237,29 +197,6 @@ services:
     command: ["python", "-u", "-m", "audio_agent.web", "--host", "0.0.0.0", "--port", "10004"]
     environment: {<<: *common-environment, SERVICE_PORT: "10004", HEALTH_PATH: /health}
     ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:10004:10004"]
-
-  auto-publish-pipeline:
-    <<: *common-service
-    shm_size: 512mb
-    build:
-      context: .
-      target: hyperframes
-      args:
-        SERVICE_DIR: Auto-Publish-Pipeline
-        EXTRA_REQUIREMENTS: "Script-Adaptation Video-Generation Finished-Video-Manager"
-        INSTALL_PLAYWRIGHT: "1"
-        SYSTEM_PACKAGES: ffmpeg
-    working_dir: /workspace/Auto-Publish-Pipeline
-    command: ["python", "-u", "-m", "auto_publish_pipeline.web", "--host", "0.0.0.0", "--port", "10005"]
-    environment: {<<: *common-environment, SERVICE_PORT: "10005", HEALTH_PATH: /health}
-    ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:10005:10005"]
-    volumes:
-      - "${OPC_VAULT_ROOT:?Set OPC_VAULT_ROOT in .env}:/vault"
-      - "${OPC_DOCKER_DATA_ROOT:?Set OPC_DOCKER_DATA_ROOT in .env}/config:/config"
-      - "${OPC_DOCKER_DATA_ROOT:?Set OPC_DOCKER_DATA_ROOT in .env}/auto-publish-data:/workspace/Auto-Publish-Pipeline/data"
-      - "${OPC_DOCKER_DATA_ROOT:?Set OPC_DOCKER_DATA_ROOT in .env}/finished-video-data:/workspace/Finished-Video-Manager/data"
-      - "${OPC_DOCKER_DATA_ROOT:?Set OPC_DOCKER_DATA_ROOT in .env}/video-assembly-data:/workspace/Video-Generation/assembly/data"
-      - ./Finished-Video-Manager/config:/workspace/Finished-Video-Manager/config
 
   unified-script-agent:
     <<: *common-service
