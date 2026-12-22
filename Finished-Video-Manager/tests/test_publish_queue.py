@@ -612,6 +612,73 @@ class PublishQueueTest(unittest.TestCase):
             self.assertEqual(calls, ["second.mp4", "first.mp4"])
             self.assertEqual(queue.payload()["counts"].get("published"), 2)
 
+    def test_delete_canceled_removes_only_selected_records(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            queue = PublishQueue(Path(directory) / "queue.sqlite3", lambda item: {})
+            selected = queue.enqueue([task(str(i)) for i in range(1001)] + [photo_task("photo")])
+            queue.enqueue([facebook_task("keep")])
+            queue.control("clear_pending")
+            queue.enqueue([task("pending")])
+            before = queue.payload()
+            self.assertEqual(queue.delete_canceled(selected), len(selected))
+            after = queue.payload()
+            self.assertEqual(after["tasks"], before["tasks"][-2:])
+            self.assertEqual(after["counts"], {"canceled": 1, "pending": 1})
+
+    def test_delete_canceled_rejects_invalid_or_changed_selection_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            queue = PublishQueue(Path(directory) / "queue.sqlite3", lambda item: {})
+            canceled, published, pending = queue.enqueue([task("cancel"), task("publish"), task("wait")])
+            queue.task_action(canceled, "cancel")
+            queue.control("resume")
+            queue._execute_next()
+            before = queue.payload()["tasks"]
+            self.assertEqual([row["status"] for row in before], ["canceled", "published", "pending"])
+            for ids in (None, [], [True], [1.0], ["1"], [0], [-1], [2**63], [canceled, canceled],
+                        [canceled, pending], [canceled, published], [canceled, 999]):
+                with self.subTest(ids=ids), self.assertRaises(ValueError):
+                    queue.delete_canceled(ids)
+                self.assertEqual(queue.payload()["tasks"], before)
+
+    def test_delete_published_removes_only_selected_records_and_verifications(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            queue = PublishQueue(path, lambda item: {})
+            selected = queue.enqueue([task(str(i)) for i in range(1001)] + [
+                photo_task("photo"), facebook_task("fb"), {**task("ig"), "platform": "instagram"},
+            ])
+            keep = queue.enqueue([task("keep")])[0]
+            with sqlite3.connect(path) as connection:
+                connection.execute("UPDATE queue_tasks SET status='published'")
+            queue.save_verification(selected[0], {"verification_status": "not_found"})
+            queue.save_verification(keep, {"verification_status": "error"})
+            queue.enqueue([task("pending")])
+            before = queue.payload()
+            self.assertEqual(queue.delete_published(selected), len(selected))
+            after = queue.payload()
+            self.assertEqual(after["tasks"], before["tasks"][-2:])
+            self.assertEqual(after["counts"], {"published": 1, "pending": 1})
+            with sqlite3.connect(path) as connection:
+                self.assertEqual(connection.execute("SELECT task_id FROM queue_verifications").fetchall(), [(keep,)])
+
+    def test_delete_published_rolls_back_tasks_and_post_ids_on_invalid_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            queue = PublishQueue(Path(directory) / "queue.sqlite3", lambda item: {})
+            published, canceled, pending = queue.enqueue([task("publish"), task("cancel"), task("wait")])
+            queue.task_action(canceled, "cancel")
+            queue.control("resume")
+            queue._execute_next()
+            queue.save_verification(published, {
+                "verification_status": "matched", "post_id": "7777777777777777777",
+                "post_url": "https://www.tiktok.com/@example/video/7777777777777777777",
+            })
+            before = queue.payload()["tasks"]
+            for ids in (None, [], [True], [1.0], ["1"], [0], [-1], [2**63], [published, published],
+                        [published, pending], [published, canceled], [published, 999]):
+                with self.subTest(ids=ids), self.assertRaisesRegex(ValueError, "已发布"):
+                    queue.delete_published(ids)
+                self.assertEqual(queue.payload()["tasks"], before)
+
     def test_running_task_becomes_needs_review_after_restart(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "queue.sqlite3"
