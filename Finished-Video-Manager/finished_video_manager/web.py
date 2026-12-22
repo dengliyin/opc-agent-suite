@@ -24,7 +24,7 @@ from typing import Any
 from opc_shared.ui_theme import send_theme_css
 from opc_shared.vault_snapshot import cached_or_empty, load_snapshot, refresh_snapshot
 
-from . import comment_execution, comments
+from . import comment_execution, comments, post_verification
 from .photo_library import photo_file_revision, safe_photo_path, scan_photo_groups, trash_photo_groups, trash_single_photo
 from .photo_page import PHOTO_PAGE_HTML
 from .publish_queue import REEL_PLATFORMS, PublishQueue, require_tiktok_platform, require_video_platform
@@ -63,6 +63,7 @@ PRODUCT_INFO_ROOT = VAULT_ROOT / "wiki" / "产品" / "产品信息"
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm"}
 COMMENT_LOCK = threading.Lock()
 COMMENT_BATCH = comment_execution.Batch()
+VERIFICATION = post_verification.Verification()
 PUBLISH_LOCK = threading.Lock()
 PHOTO_LIBRARY_LOCK = threading.Lock()
 PUBLISH_QUEUE: PublishQueue | None = None
@@ -864,12 +865,58 @@ def close_comment_window(profile_id: str) -> None:
     raise RuntimeError("未确认窗口已关闭")
 
 
-def comment_browser(pw, profile_id):
-    ports = bitbrowser_post("/browser/ports", {}).get("data") or {}
+def comment_browser(pw, profile_id, ports=None):
+    if ports is None:
+        ports = bitbrowser_post("/browser/ports", {}).get("data") or {}
     if profile_id in ports:
         endpoint = normalize_cdp_endpoint(f"127.0.0.1:{int(ports[profile_id])}")
         return pw.chromium.connect_over_cdp(endpoint, timeout=15000)
     return connect_bitbrowser_cdp(pw, profile_id)
+
+
+@contextmanager
+def verification_page(profile_id):
+    from playwright.sync_api import sync_playwright
+
+    visible_bitbrowser_profile(profile_id)
+    with sync_playwright() as pw:
+        status = bitbrowser_post("/browser/ports", {})
+        ports = status.get("data")
+        if not status.get("success") or not isinstance(ports, dict):
+            raise ValueError("无法确认比特浏览器窗口状态")
+        browser = comment_browser(pw, profile_id, ports)
+        if len(browser.contexts) != 1:
+            raise ValueError("无法确认比特浏览器会话")
+        context = browser.contexts[0]
+        original = {tab: tab.url for tab in context.pages}
+        page = context.new_page()
+        try:
+            yield page
+        finally:
+            if not page.is_closed():
+                page.close()
+        # Avoid accumulating newly launched windows during a historical scan.
+        # Never close a window that was open already or has since been used.
+        if (profile_id not in ports and not PUBLISH_LOCK.locked() and browser.is_connected()
+                and original == {tab: tab.url for tab in context.pages}):
+            try:
+                close_bitbrowser_profile({"profile_id": profile_id})
+            except (OSError, RuntimeError, ValueError):
+                print("作品核对完成，但未能关闭本次启动的比特浏览器窗口", file=sys.stderr, flush=True)
+
+
+def verification_duration(value):
+    try:
+        path = safe_video_path(value)
+        if path.is_file():
+            result = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                capture_output=True, check=True, timeout=5,
+            )
+            return float(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # Historical videos may have been moved or removed.
+    return None
 
 
 @contextmanager
@@ -4987,14 +5034,26 @@ QUEUE_HTML = r"""<!doctype html>
     .metric:last-child { border-right:0; }
     button.metric { border:0; border-right:1px solid var(--line); border-radius:0; background:transparent; color:inherit; text-align:left; box-shadow:none; }
     button.metric:hover { background:var(--accent); }
-    button.metric.active { background:var(--ink); color:#fff; box-shadow:inset 0 -4px 0 var(--accent); }
-    button.metric.active .metricLabel { color:#fff; }
+    button.metric.active { background:var(--ink); color:var(--bg); box-shadow:inset 0 -4px 0 var(--accent); }
+    button.metric.active .metricLabel { color:inherit; }
     .metricLabel { color:var(--muted); font-size:11px; font-weight:760; }
     .metricValue { margin-top:5px; font-size:19px; font-weight:860; }
     .toolbar { min-height:54px; padding:9px 12px; display:flex; align-items:center; justify-content:space-between; gap:12px; border-bottom:1px solid var(--line); background:var(--soft); }
     .toolbarActions { display:flex; gap:8px; flex-wrap:wrap; }
     .statusText { color:var(--muted); font-size:12px; }
     .listFilters { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 12px; border-bottom:1px solid var(--line); }
+    #queueProfile { width:min(340px,100%); }
+    #queueProduct { max-width:min(240px,100%); }
+    #verificationTools:not([hidden]), #verificationProgress:not([hidden]), #selectionTools:not([hidden]) { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+    #verificationProgress { padding:8px 12px; border-bottom:1px solid var(--line); }
+    .verifyCheck { white-space:nowrap; }
+    .verifyCheck input { min-height:0; vertical-align:middle; margin:0 5px 0 0; }
+    .postId { color:var(--blue); white-space:nowrap; font-variant-numeric:tabular-nums; }
+    .verificationNote { max-width:240px; min-width:100px; overflow-wrap:anywhere; }
+    #candidateDialog { width:min(620px,95vw); color:var(--ink); background:var(--surface); border:1px solid var(--line); overflow-wrap:anywhere; }
+    #candidateDialog::backdrop { background:#0008; }
+    #candidateList > div { padding:12px 0; border-top:1px solid var(--line); }
+    #candidateList button { float:right; }
     .tableWrap { overflow:auto; }
     table { width:100%; border-collapse:collapse; min-width:1380px; }
     th, td { padding:9px 8px; text-align:left; vertical-align:top; border-bottom:1px solid rgba(16,16,16,.16); }
@@ -5012,7 +5071,7 @@ QUEUE_HTML = r"""<!doctype html>
     .actions { display:flex; gap:5px; flex-wrap:wrap; min-width:170px; }
     .actions button { padding:5px 7px; box-shadow:none; }
     .empty { padding:28px; color:var(--muted); text-align:center; }
-    .pagination { min-height:48px; padding:9px 12px; display:flex; align-items:center; justify-content:flex-end; gap:8px; border-top:1px solid var(--line); background:var(--soft); }
+    .pagination { position:sticky; bottom:0; z-index:2; min-height:48px; padding:9px 12px; display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; border-top:1px solid var(--line); background:var(--soft); }
     .pagination[hidden] { display:none; }
     .pageInfo { min-width:180px; color:var(--muted); text-align:center; font-size:12px; }
     @media (max-width:760px) { header { padding:12px; align-items:flex-start; flex-direction:column; } .summary { grid-template-columns:1fr 1fr; } .metric { border-bottom:1px solid var(--line); } .toolbar { align-items:flex-start; flex-direction:column; } }
@@ -5049,14 +5108,37 @@ QUEUE_HTML = r"""<!doctype html>
       </div>
       <div class="listFilters">
         <label for="queuePlatform">任务平台</label>
-        <select id="queuePlatform" onchange="currentPage = 1; renderTaskList()">
+        <select id="queuePlatform" onchange="selectTaskFilter(activeStatus)">
           <option value="">全部平台</option><option value="tiktok">TikTok</option><option value="facebook">Facebook</option><option value="instagram">Instagram</option>
         </select>
-        <span class="statusText">仅筛选下方任务；上方统计和队列操作始终覆盖全部平台。</span>
+        <label for="queueProfile">窗口名称</label>
+        <input id="queueProfile" type="search" list="queueProfileNames" autocomplete="off" placeholder="输入窗口名称或账号关键词" oninput="selectTaskFilter(activeStatus)">
+        <datalist id="queueProfileNames"></datalist>
+        <label for="queueProduct">产品</label>
+        <select id="queueProduct" onchange="selectTaskFilter(activeStatus)"><option value="">全部产品</option></select>
+        <button type="button" onclick="clearQueueFilters()">重置筛选</button>
+        <span class="statusText">仅筛选下方列表，上方统计和队列操作仍针对全部任务。</span>
+        <div id="selectionTools" hidden>
+          <button id="selectPage" onclick="toggleTaskSelection(true)">全选本页</button>
+          <button id="selectAllTasks" onclick="toggleTaskSelection()">全选</button>
+          <button id="deleteSelected" class="danger" onclick="deleteRecords()" disabled>删除选中 (0)</button>
+          <span class="statusText">全选包含当前筛选结果的所有页，仅删除队列记录。</span>
+          <span id="deleteMessage" role="status"></span>
+        </div>
+        <div id="verificationTools" hidden>
+          <button id="verifySelected" onclick="verifyBatch(false)">核对选中</button>
+          <button id="verifyAll" onclick="verifyBatch(true)">核对全部未核对作品</button>
+          <span class="statusText">仅核对 TikTok 视频，不会重新发布。</span>
+        </div>
+        <span id="verificationError" class="error" role="alert"></span>
+      </div>
+      <div id="verificationProgress" hidden>
+        <span id="verificationSummary" role="status"></span>
+        <button class="danger" id="stopVerification" onclick="verificationRequest('/stop', {})">停止核对</button>
       </div>
       <div class="tableWrap">
         <table>
-          <thead><tr><th>#</th><th>状态</th><th>平台</th><th>成品</th><th>产品/国家</th><th>发布目标</th><th>发布文案</th><th>商品 ID</th><th>时间</th><th>错误</th><th>操作</th></tr></thead>
+          <thead><tr><th>#</th><th>状态</th><th>平台</th><th>成品</th><th>产品/国家</th><th>发布目标</th><th>发布文案</th><th>商品 ID</th><th>时间</th><th id="taskResultHeading">错误</th><th>操作</th></tr></thead>
           <tbody id="rows"></tbody>
         </table>
       </div>
@@ -5064,11 +5146,21 @@ QUEUE_HTML = r"""<!doctype html>
         <button id="previousPage" type="button" onclick="changePage(-1)">上一页</button>
         <span id="pageInfo" class="pageInfo"></span>
         <button id="nextPage" type="button" onclick="changePage(1)">下一页</button>
+        <label for="pageSelect">跳至</label>
+        <select id="pageSelect" aria-label="选择页码" onchange="goToPage(Number(this.value))"></select>
       </div>
     </section>
   </main>
+  <dialog id="candidateDialog" aria-labelledby="candidateHeading">
+    <div class="toolbar"><strong id="candidateHeading">人工确认 TikTok 作品</strong><form method="dialog"><button>关闭</button></form></div>
+    <p id="candidateTask"></p>
+    <div id="candidateList"></div>
+  </dialog>
   <script>
     let queue = null;
+    const taskSelection = new Set();
+    let verificationBusy = false;
+    let deletingRecords = false;
     const PAGE_SIZE = 20;
     let activeStatus = 'pending';
     let currentPage = 1;
@@ -5084,6 +5176,7 @@ QUEUE_HTML = r"""<!doctype html>
     }
     function render() {
       const counts = queue.counts || {};
+      renderQueueFilters();
       const running = Number(counts.running || 0);
       const pending = Number(counts.pending || 0);
       const scheduledAt = Number(queue.scheduled_at || 0);
@@ -5116,21 +5209,69 @@ QUEUE_HTML = r"""<!doctype html>
       else setStatus('当前没有待执行任务。');
       updateCountdown();
     }
+    function renderQueueFilters() {
+      const profiles = new Set();
+      const products = new Map();
+      for (const task of queue.tasks || []) {
+        const name = task.profile_name || task.profile_id;
+        if (name) profiles.add(name);
+        const code = task.product_code;
+        if (!code || products.has(code)) continue;
+        const folder = (task.video_path || '').split(/[\\/]/).at(-2);
+        products.set(code, folder?.startsWith(code + '-') ? folder : code);
+      }
+      const compare = new Intl.Collator('zh-CN', {numeric:true}).compare;
+      const names = document.getElementById('queueProfileNames');
+      const options = [...profiles].sort(compare).map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
+      if (names.innerHTML !== options) names.innerHTML = options;
+      const select = document.getElementById('queueProduct');
+      const choices = '<option value="">全部产品</option>' + [...products.keys()].sort(compare)
+        .map(code => `<option value="${escapeHtml(code)}">${escapeHtml(products.get(code))}</option>`).join('');
+      if (select.innerHTML !== choices) {
+        const previous = select.value;
+        select.innerHTML = choices;
+        select.value = products.has(previous) ? previous : '';
+      }
+    }
+    function clearQueueFilters() {
+      for (const id of ['queuePlatform', 'queueProfile', 'queueProduct']) document.getElementById(id).value = '';
+      selectTaskFilter(activeStatus);
+    }
+    function hasQueueFilters() {
+      return ['queuePlatform', 'queueProfile', 'queueProduct'].some(id => document.getElementById(id).value.trim());
+    }
     function selectTaskFilter(status) {
+      taskSelection.clear();
+      document.getElementById('deleteMessage').textContent = '';
+      document.getElementById('verificationError').textContent = '';
       activeStatus = status;
       currentPage = 1;
       renderTaskList();
     }
     function filteredTasks() {
       const platform = document.getElementById('queuePlatform').value;
-      return (queue?.tasks || []).filter(task => (!platform || (task.platform || 'tiktok') === platform)
+      const profile = document.getElementById('queueProfile').value.trim().toLowerCase();
+      const product = document.getElementById('queueProduct').value;
+      const tasks = (queue?.tasks || []).filter(task => (!platform || (task.platform || 'tiktok') === platform)
+        && (!profile || (task.profile_name || task.profile_id || '').toLowerCase().includes(profile))
+        && (!product || task.product_code === product)
         && (activeStatus === 'problem' ? ['failed', 'needs_review'].includes(task.status) : task.status === activeStatus));
+      if (activeStatus === 'published') {
+        const publishedTime = task => {
+          const stamp = task.completed_at || task.started_at || task.created_at || '';
+          return Date.parse(stamp.replace(' ', 'T').replace(/ ([+-]\d{2})(\d{2})$/, '$1:$2')) || 0;
+        };
+        tasks.sort((a, b) => publishedTime(b) - publishedTime(a));
+      }
+      return tasks;
     }
     function renderTaskList() {
       const tasks = filteredTasks();
       const totalPages = Math.max(1, Math.ceil(tasks.length / PAGE_SIZE));
-      currentPage = Math.min(currentPage, totalPages);
+      currentPage = Math.max(1, Math.min(currentPage, totalPages));
       const pageTasks = tasks.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+      renderSelectionTools(tasks, pageTasks);
+      renderVerification(tasks);
       document.getElementById('rows').innerHTML = pageTasks.length
         ? pageTasks.map(rowHtml).join('')
         : `<tr><td colspan="11" class="empty">当前筛选下没有${escapeHtml(filterLabels[activeStatus])}的任务。</td></tr>`;
@@ -5141,14 +5282,176 @@ QUEUE_HTML = r"""<!doctype html>
       });
       const pagination = document.getElementById('pagination');
       pagination.hidden = tasks.length === 0;
+      const select = document.getElementById('pageSelect');
+      if (select.childElementCount !== totalPages) {
+        select.innerHTML = Array.from({length:totalPages}, (_, i) => `<option value="${i+1}">第 ${i+1} 页</option>`).join('');
+      }
+      if (select.value !== String(currentPage)) select.value = String(currentPage);
+      select.disabled = totalPages === 1;
       document.getElementById('pageInfo').textContent = `第 ${currentPage} / ${totalPages} 页 · 共 ${tasks.length} 条 · 每页 ${PAGE_SIZE} 条`;
       document.getElementById('previousPage').disabled = currentPage <= 1;
       document.getElementById('nextPage').disabled = currentPage >= totalPages;
     }
     function changePage(offset) {
-      currentPage += offset;
+      goToPage(currentPage + offset);
+    }
+    function goToPage(page) {
+      currentPage = page;
       renderTaskList();
-      document.querySelector('.tableWrap').scrollTo({top:0, behavior:'smooth'});
+      const table = document.querySelector('.tableWrap');
+      table.scrollTo({top:0, behavior:'smooth'});
+      if (table.getBoundingClientRect().top < 0) table.scrollIntoView({block:'start'});
+    }
+    function isPublishedVideo(task) {
+      return task.status === 'published' && (task.platform || 'tiktok') === 'tiktok' && (task.content_type || 'video') === 'video';
+    }
+    function deletionLocked() {
+      return deletingRecords || (activeStatus === 'published' && verificationLocked());
+    }
+    function renderSelectionTools(tasks, pageTasks) {
+      const visible = activeStatus === 'published' || activeStatus === 'canceled';
+      document.getElementById('selectionTools').hidden = !visible;
+      if (!visible) return;
+      const ids = new Set(tasks.map(t => t.id));
+      for (const id of taskSelection) if (!ids.has(id)) taskSelection.delete(id);
+      const page = document.getElementById('selectPage');
+      page.disabled = !pageTasks.length || deletionLocked();
+      page.textContent = pageTasks.length && pageTasks.every(t => taskSelection.has(t.id)) ? '取消本页全选' : '全选本页';
+      const all = document.getElementById('selectAllTasks');
+      all.disabled = !ids.size || deletionLocked();
+      all.textContent = ids.size && taskSelection.size === ids.size ? '取消全选' : `全选 (${ids.size})`;
+      const remove = document.getElementById('deleteSelected');
+      remove.disabled = !taskSelection.size || deletionLocked();
+      remove.textContent = `删除选中 (${taskSelection.size})`;
+    }
+    function selectTask(id, checked) {
+      if (checked) taskSelection.add(id);
+      else taskSelection.delete(id);
+    }
+    function toggleTaskSelection(pageOnly = false) {
+      const tasks = filteredTasks();
+      const scope = pageOnly ? tasks.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE) : tasks;
+      const checked = !scope.every(t => taskSelection.has(t.id));
+      scope.forEach(t => selectTask(t.id, checked));
+      renderTaskList();
+    }
+    async function deleteRecords(id) {
+      const status = activeStatus;
+      if (!['published', 'canceled'].includes(status) || deletionLocked()) return;
+      const tasks = filteredTasks().filter(t => id === undefined ? taskSelection.has(t.id) : t.id === id);
+      if (!tasks.length) return;
+      const label = statusLabels[status] + '记录';
+      const target = tasks.length === 1 ? `任务 #${tasks[0].position} 的${label}` : `选中的 ${tasks.length} 条${label}（含跨页选择）`;
+      const scope = status === 'published' ? '仅删除队列记录及关联的作品 ID，保留成品库发布历史。删除后可能影响图文和 Reel 重复入队检查。' : '仅删除队列记录。';
+      if (!confirm(`确认永久删除${target}？\n${scope}\n不会删除本地素材或平台作品。此操作不可撤销。`)) return;
+      const message = document.getElementById('deleteMessage');
+      message.textContent = '';
+      deletingRecords = true;
+      renderTaskList();
+      try {
+        const res = await fetch('/api/queue/delete-' + status, {
+          method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({task_ids:tasks.map(t => t.id)})
+        });
+        const body = await res.json();
+        if (!res.ok || !body.ok) throw new Error(body.error || '删除失败');
+        queue = body.queue;
+        render();
+        if (activeStatus !== status) return;
+        message.className = 'statusText';
+        message.textContent = `已删除 ${body.deleted} 条${label}。`;
+      } catch (err) {
+        if (activeStatus !== status) return;
+        message.className = 'error';
+        message.textContent = err.message;
+      } finally {
+        deletingRecords = false;
+        renderTaskList();
+      }
+    }
+    function needsVerification(task) { return isPublishedVideo(task) && !task.post_id; }
+    function verificationLocked() { return deletingRecords || verificationBusy || queue?.verification?.running; }
+    function renderVerification(tasks) {
+      const visible = activeStatus === 'published' && ['', 'tiktok'].includes(document.getElementById('queuePlatform').value);
+      document.getElementById('taskResultHeading').textContent = visible ? '作品 ID' : '错误';
+      document.getElementById('verificationTools').hidden = !visible;
+      const progress = queue?.verification || {};
+      document.getElementById('verificationProgress').hidden = !progress.running && !(visible && progress.total);
+      document.getElementById('verificationSummary').textContent = [
+        `TikTok 核对 ${progress.done || 0}/${progress.total || 0}`, progress.profile_name,
+        `匹配 ${progress.matched || 0} · 未找到 ${progress.not_found || 0} · 待确认 ${progress.ambiguous || 0} · 出错 ${progress.errors || 0}`,
+        progress.message
+      ].filter(Boolean).join(' · ');
+      const stop = document.getElementById('stopVerification');
+      stop.hidden = !progress.running;
+      stop.disabled = progress.stopping || verificationBusy;
+      stop.textContent = progress.stopping ? '正在停止…' : '停止核对';
+      if (!visible) return;
+      const eligible = tasks.filter(needsVerification);
+      const count = eligible.filter(t => taskSelection.has(t.id)).length;
+      const selected = document.getElementById('verifySelected');
+      selected.disabled = !count || verificationLocked();
+      selected.textContent = `核对选中 (${count})`;
+      const all = document.getElementById('verifyAll');
+      all.disabled = !eligible.length || verificationLocked();
+      all.textContent = hasQueueFilters() ? `核对筛选结果 (${eligible.length})` : `核对全部未核对作品 (${eligible.length})`;
+    }
+    function verifyBatch(all) {
+      const tasks = filteredTasks().filter(t => needsVerification(t) && (all || taskSelection.has(t.id)));
+      const profiles = new Set(tasks.map(t => t.profile_id));
+      const global = all && !hasQueueFilters();
+      const scope = !all ? '跨页选中的' : global ? '所有页面中尚无作品 ID 的' : '当前筛选结果中所有页面尚无作品 ID 的';
+      if (!tasks.length || !confirm(`确认核对${scope} ${tasks.length} 条 TikTok 视频？\n将依次读取 ${profiles.size} 个比特浏览器窗口的作品列表，不会重新发布。`)) return;
+      return verificationRequest('', global ? {all_unverified:true,expected_count:tasks.length} : {task_ids:tasks.map(t => t.id)});
+    }
+    async function verificationRequest(path, payload) {
+      if (verificationBusy || (path !== '/stop' && verificationLocked())) return;
+      verificationBusy = true;
+      const error = document.getElementById('verificationError');
+      error.textContent = '';
+      renderTaskList();
+      try {
+        const res = await fetch('/api/queue/verify' + path, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+        const body = await res.json();
+        if (!res.ok || !body.ok) throw new Error(body.error || '核对请求失败');
+        queue.verification = body.verification;
+        if (activeStatus === 'published' && !path) taskSelection.clear();
+        await loadQueue();
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        verificationBusy = false;
+        renderTaskList();
+      }
+    }
+    function postLink(item) {
+      const id = escapeHtml(item.post_id);
+      const match = /^https:\/\/www\.tiktok\.com\/@[\w.]+\/video\/(\d+)$/.exec(item.post_url);
+      return match && match[1] === item.post_id ? `<a class="postId" href="${escapeHtml(item.post_url)}" target="_blank" rel="noopener noreferrer">${id}</a>` : id;
+    }
+    async function copyPostId(id, button) {
+      const postId = queue.tasks.find(t => t.id === id).post_id;
+      try { await navigator.clipboard.writeText(postId); button.textContent = '已复制'; }
+      catch { prompt('请手动复制作品 ID', postId); }
+    }
+    function showCandidates(id) {
+      const task = queue.tasks.find(t => t.id === id);
+      document.getElementById('candidateTask').textContent = `#${task.position} · ${task.profile_name} · ${task.completed_at} · ${task.caption}`;
+      document.getElementById('candidateList').innerHTML = task.verification_candidates.map(item => `<div>
+        <button data-post="${escapeHtml(item.post_id)}" onclick="confirmCandidate(${id},this.dataset.post)">确认此作品</button>
+        ${postLink(item)} · ${escapeHtml(item.created_at)} ${item.duration ? ' · ' + escapeHtml(item.duration) + ' 秒' : ''}
+        <p>${escapeHtml(item.caption)}</p></div>`).join('');
+      document.getElementById('candidateDialog').showModal();
+    }
+    function confirmCandidate(id, postId) {
+      if (!confirm(`确认将作品 ID ${postId} 绑定到这条任务？确认后不能覆盖。`)) return;
+      document.getElementById('candidateDialog').close();
+      return verificationRequest('/confirm', {task_id:id,post_id:postId});
+    }
+    function verificationResult(task) {
+      const labels = {not_found:'未找到', ambiguous:'待确认', error:'核对失败'};
+      const result = task.post_id ? postLink(task) : escapeHtml(labels[task.verification_status] || '未核对');
+      const note = task.verification_message ? `<br><small class="statusText">${escapeHtml(task.verification_message)}</small>` : '';
+      return `<td class="verificationNote" title="${escapeHtml(task.verified_at)}">${result}${note}</td>`;
     }
     function rowHtml(task) {
       const time = [task.created_at && `入队 ${task.created_at}`, task.started_at && `开始 ${task.started_at}`, task.completed_at && `完成 ${task.completed_at}`].filter(Boolean).join('<br>');
@@ -5160,15 +5463,24 @@ QUEUE_HTML = r"""<!doctype html>
       const platform = task.platform || 'tiktok';
       const profile = escapeHtml(task.profile_name || task.profile_id || '—');
       const target = platform === 'facebook' || platform === 'instagram' ? `窗口：${profile}` : `账号：${profile}`;
+      const check = ['published', 'canceled'].includes(task.status) ? `<input type="checkbox" aria-label="选中${statusLabels[task.status]}任务 ${task.position}" onchange="selectTask(${task.id},this.checked);renderTaskList()" ${taskSelection.has(task.id) ? 'checked' : ''} ${deletionLocked() ? 'disabled' : ''}>` : '';
       return `<tr>
-        <td>${task.position}</td><td><span class="status ${escapeHtml(task.status)}">${escapeHtml(statusLabels[task.status] || task.status)}</span><br><small>尝试 ${task.attempts}</small></td>
+        <td class="verifyCheck">${check}${task.position}</td><td><span class="status ${escapeHtml(task.status)}">${escapeHtml(statusLabels[task.status] || task.status)}</span><br><small>尝试 ${task.attempts}</small></td>
         <td>${escapeHtml(platformLabels[platform] || platform)}</td>
         <td class="videoName">${photoDetails}${escapeHtml(task.video_name)}</td><td>${escapeHtml(task.product_code)} / ${escapeHtml(task.country)}</td>
         <td>${target}</td><td class="caption">${photoTitle}${escapeHtml(task.caption)}${skippedNote}</td><td>${platform !== 'tiktok' ? '—' : task.attach_product ? escapeHtml(task.product_id) : '不挂车'}</td>
-        <td>${time}</td><td class="error">${escapeHtml(task.error || '')}</td><td><div class="actions">${taskActions(task)}</div></td>
+        <td>${time}</td>${isPublishedVideo(task) ? verificationResult(task) : `<td class="error">${escapeHtml(task.error || '')}</td>`}<td><div class="actions">${taskActions(task)}</div></td>
       </tr>`;
     }
     function taskActions(task) {
+      if (task.status === 'published' || task.status === 'canceled') {
+        const remove = `<button class="danger" onclick="deleteRecords(${task.id})" ${deletionLocked() ? 'disabled' : ''}>删除</button>`;
+        if (!isPublishedVideo(task)) return remove;
+        if (task.post_id) return `<button onclick="copyPostId(${task.id},this)">复制 ID</button>${remove}`;
+        const disabled = verificationLocked() ? 'disabled' : '';
+        const manual = task.verification_candidates?.length ? `<button ${disabled} onclick="showCandidates(${task.id})">人工确认</button>` : '';
+        return `<button ${disabled} onclick="verificationRequest('',{task_ids:[${task.id}]})">${task.verification_status ? '重新核对' : '核对'}</button>${manual}${remove}`;
+      }
       if (task.platform && !Object.hasOwn(platformLabels, task.platform)) {
         return ['pending', 'failed', 'needs_review'].includes(task.status)
           ? `<span>尚未接通</span><button class="danger" onclick="taskAction(${task.id},'cancel')">取消</button>` : '';
@@ -5279,7 +5591,7 @@ class Handler(BaseHTTPRequestHandler):
                 query = urllib.parse.parse_qs(parsed.query)
                 json_response(self, 200, daily_kpis_payload(query.get("date", [""])[0]))
             elif parsed.path == "/api/queue":
-                json_response(self, 200, get_publish_queue().payload())
+                json_response(self, 200, {**get_publish_queue().payload(), "verification": VERIFICATION.status()})
             elif parsed.path == "/api/comments":
                 payload = comments.history(DATA_ROOT / "comments.sqlite3")
                 payload["batch"] = COMMENT_BATCH.status
@@ -5310,7 +5622,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API.
         parsed = urllib.parse.urlparse(self.path)
         try:
-            if parsed.path == "/api/comments/sync":
+            if parsed.path in ("/api/queue/verify", "/api/queue/verify/stop", "/api/queue/verify/confirm"):
+                origin = self.headers.get("Origin")
+                if self.headers.get_content_type() != "application/json" or (
+                    origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host")
+                ):
+                    raise ValueError("请从发布队列页面操作")
+                progress = VERIFICATION.request(
+                    parsed.path.rsplit("/", 1)[-1], read_json_body(self), get_publish_queue(),
+                    COMMENT_LOCK, PUBLISH_LOCK, verification_page, verification_duration,
+                )
+                json_response(self, 200, {"ok": True, "verification": progress})
+            elif parsed.path == "/api/comments/sync":
                 if self.headers.get_content_type() != "application/json":
                     raise ValueError("需要 JSON 请求")
                 json_response(self, 200, sync_comments(read_json_body(self).get("profile_id")))
@@ -5345,20 +5668,43 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     raise ValueError("不支持的发布内容类型")
                 json_response(self, 200, {"ok": True, "task_ids": task_ids, "queue": get_publish_queue().payload()})
+            elif parsed.path in ("/api/queue/delete-canceled", "/api/queue/delete-published"):
+                origin = self.headers.get("Origin")
+                if self.headers.get_content_type() != "application/json" or (
+                    origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host")
+                ):
+                    raise ValueError("请从发布队列页面操作")
+                payload = read_json_body(self)
+                if not isinstance(payload, dict) or set(payload) != {"task_ids"}:
+                    raise ValueError("请选择要删除的队列记录")
+                queue = get_publish_queue()
+                if parsed.path == "/api/queue/delete-published":
+                    with VERIFICATION.lock:
+                        if VERIFICATION.progress["running"]:
+                            raise ValueError("请先停止作品核对，再删除已发布记录")
+                        deleted = queue.delete_published(payload["task_ids"])
+                else:
+                    deleted = queue.delete_canceled(payload["task_ids"])
+                json_response(self, 200, {"ok": True, "deleted": deleted,
+                                          "queue": {**queue.payload(), "verification": VERIFICATION.status()}})
             elif parsed.path == "/api/queue/control":
                 payload = read_json_body(self)
-                result = get_publish_queue().control(
-                    str(payload.get("action", "")),
-                    str(payload.get("execution_mode", "")),
-                    float(payload.get("scheduled_at", 0) or 0),
-                )
-                json_response(self, 200, result)
+                action = str(payload.get("action", ""))
+                with VERIFICATION.lock:
+                    if action in ("resume", "schedule") and VERIFICATION.progress["running"]:
+                        raise ValueError("请先停止作品核对，再启动或预约发布")
+                    result = get_publish_queue().control(
+                        action, str(payload.get("execution_mode", "")), float(payload.get("scheduled_at", 0) or 0),
+                    )
+                json_response(self, 200, {**result, "verification": VERIFICATION.status()})
             elif parsed.path == "/api/queue/task":
                 payload = read_json_body(self)
                 task_id, action = int(payload.get("task_id", 0)), str(payload.get("action", ""))
                 queue = get_publish_queue()
                 if action == "retry":
-                    with PHOTO_LIBRARY_LOCK:
+                    with VERIFICATION.lock, PHOTO_LIBRARY_LOCK:
+                        if VERIFICATION.progress["running"]:
+                            raise ValueError("请先停止作品核对，再重试发布")
                         task = next((item for item in queue.payload()["tasks"] if item["id"] == task_id), None)
                         if task and task["content_type"] == "photo" and task["status"] == "failed":
                             for path in task["photo_paths"]:
@@ -5366,7 +5712,7 @@ class Handler(BaseHTTPRequestHandler):
                         result = queue.task_action(task_id, action)
                 else:
                     result = queue.task_action(task_id, action)
-                json_response(self, 200, result)
+                json_response(self, 200, {**result, "verification": VERIFICATION.status()})
             elif parsed.path == "/api/photos/delete":
                 if self.headers.get_content_type() != "application/json":
                     raise ValueError("批量删除须提交 JSON 请求")
