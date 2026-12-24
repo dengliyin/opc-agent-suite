@@ -16,6 +16,9 @@ header,ul{padding:16px 20px}h2{font-size:17px;margin:0}time{font-size:13px}
 p{margin:0 20px 16px}#notice{margin-left:0}
 ul{display:flex;gap:8px 18px;flex-wrap:wrap;border-top:1px solid var(--line);list-style:none;margin:0;overflow-wrap:anywhere}
 li{color:#89b9ff}.warning{color:#ffc185}
+summary{cursor:pointer;color:#89b9ff;padding:10px 20px;border-top:1px solid var(--line)}
+details ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr))}
+details li{color:var(--muted)}.success{color:#6bdcb4}
 </style>
 <main>
 <a href="/comments">← 返回评论管理</a>
@@ -28,18 +31,52 @@ const logs=document.getElementById('logs'),notice=document.getElementById('notic
 function add(parent,tag,text){
   const node=document.createElement(tag);node.textContent=text;parent.append(node);return node;
 }
+const stamp=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'});
+function collection(card,header,b){
+  const rows=b.windows,done=rows.filter(w=>w.complete).length,closed=rows.filter(w=>w.browser_closed).length;
+  const issues=rows.filter(w=>!w.complete||!w.browser_closed);
+  const stale=b.running&&Date.now()/1000-b.updated_at>900;
+  const stage=stale?'进度超过 15 分钟未更新':b.running?'采集中'+(b.seq?' #'+b.seq:''):
+    b.error?'未完成':issues.length||done!==b.total?'需检查':'已完成';
+  const title=add(header,'h2','自动采集评论 · '+stage+(b.backfilled?'（历史补录）':''));
+  title.className=stage==='已完成'?'success':b.running&&!stale?'':'warning';
+  add(header,'time',stamp(b.started_at)+' 开始 · '+stamp(b.updated_at)+(b.running?' 更新':' 结束'));
+  const sum=key=>rows.reduce((n,w)=>n+(w[key]||0),0);
+  if(b.total)add(card,'p','完整采集 '+done+'/'+b.total+' · 读取 '+sum('received')+' 条 · 新增 '+sum('added')+' 条 · 已关闭 '+closed+'/'+b.total+' 个窗口');
+  if(b.error)add(card,'p',b.error).className='warning';
+  if(issues.length)add(card,'p','需检查窗口 '+issues.map(w=>'#'+w.seq).join('、')).className='warning';
+  if(rows.length){
+    const details=add(card,'details','');
+    details.dataset.start=b.started_at;
+    details.open=!!logs.querySelector('details[open][data-start="'+b.started_at+'"]');
+    add(details,'summary','窗口明细（'+rows.length+'）');
+    const list=add(details,'ul','');
+    for(const w of rows){
+      const text=w.error||('读取 '+w.received+' · 新增 '+w.added+' · '+(w.complete?'完整':'未完整')+' · '+(w.browser_closed?'已关闭':'未关闭'));
+      const entry=add(list,'li','#'+w.seq+' · '+text);
+      if(!w.complete||!w.browser_closed)entry.className='warning';
+    }
+  }
+  return b.running&&!stale;
+}
 async function load(){
   try{
     const response=await fetch('/api/comments/logs',{cache:'no-store'});
     if(!response.ok)throw Error();
-    const {batches}=await response.json();
+    const {batches,collections=[],warning}=await response.json();
     const cards=document.createDocumentFragment();
-    for(const b of batches){
+    let refresh=false;
+    const entries=[...collections,...batches].sort((a,b)=>b.updated_at-a.updated_at);
+    for(const b of entries){
       const card=add(cards,'article',''),header=add(card,'header','');
+      if(b.started_at){
+        if(collection(card,header,b))refresh=true;
+        continue;
+      }
       const stage=b.interrupted?'执行中断':b.running?'正在执行'+(b.seq?' #'+b.seq:''):'处理结束';
-      const title=add(header,'h2','批次 '+b.id+' · '+stage+' · '+b.processed+'/'+b.total);
+      const title=add(header,'h2','回复与删除 · 批次 '+b.id+' · '+stage+' · '+b.processed+'/'+b.total);
       if(b.interrupted)title.className='warning';
-      add(header,'time','记录于 '+new Date(b.updated_at*1000).toLocaleString('zh-CN',{hour12:false}));
+      add(header,'time','记录于 '+stamp(b.updated_at));
       const c=b.counts;
       add(card,'p','累计已完成 '+(c.done||0)+' · 已忽略 '+(c.ignored||0)+' · 未提交 '+(c.skipped||0)+' · 待核实 '+(c.uncertain||0));
       if(b.windows.length){
@@ -51,8 +88,8 @@ async function load(){
       }
     }
     logs.replaceChildren(cards);
-    notice.textContent=batches.length?'':'暂无执行日志';
-    if(batches.some(b=>b.running))setTimeout(load,2500);
+    notice.textContent=warning||(entries.length?'':'暂无执行日志');
+    if(refresh||warning||batches.some(b=>b.running))setTimeout(load,5000);
   }catch{
     notice.textContent='日志读取失败，正在重试…';
     setTimeout(load,5000);

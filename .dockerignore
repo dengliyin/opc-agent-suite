@@ -33,6 +33,7 @@ Hybrid-Video-Collection/data/product_info_options.json
 **/downloads
 **/logs
 **/outputs
+output/playwright/
 **/run_logs
 **/storage
 **/projects

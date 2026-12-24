@@ -41,6 +41,14 @@ article p{font-size:16px;margin:7px 0;white-space:pre-wrap}article small{overflo
 #filter{max-width:100%}#reviewNote{margin-top:10px}
 #preview,#confirm{background:#8cbcff;color:#091b35;font-weight:650}
 #scope,#actionError:not(:empty){margin-top:10px}nav a:last-child{color:var(--blue)}
+nav.row{flex-wrap:wrap;gap:6px 20px}nav a:first-child{margin-right:auto}
+#schedule{background:none;border:0;padding:0;color:var(--muted)}
+#schedule b{color:var(--blue);font-weight:500;margin-left:8px}
+#scheduleDialog{width:min(380px,94vw);padding:20px}
+#scheduleDialog label{justify-content:space-between;padding:18px 0 12px}
+#scheduleDialog .row{justify-content:flex-end;margin-top:20px}
+#scheduleSave{background:var(--blue);color:#091b35;font-weight:600}
+#scheduleError:not(:empty){margin-top:10px}
 .outcome{border-radius:6px;padding:2px 8px;font-weight:600;background:#382d21;color:#ffc185}
 .outcome.replied{background:#13382d;color:var(--green)}.outcome.deleted{background:#40272d;color:#ffabb1}
 .outcome.ignored{background:#27303b;color:#c0cbd8}
@@ -54,7 +62,9 @@ footer{padding:14px 22px}.empty{padding:68px 22px;text-align:center;color:var(--
 @media(max-width:830px){main{padding:18px 14px}.layout{display:block}aside{margin-bottom:14px}header{flex-wrap:wrap}.meta time{margin-left:0}.tools,article,footer{padding:14px}.tools .row{flex-wrap:wrap}#account{max-width:100%;width:100%}}
 </style>
 <main>
-<nav class="row"><a href="/">← 返回控制台</a><a href="/comments/logs">执行日志 →</a></nav>
+<nav class="row"><a href="/">← 返回控制台</a>
+<button id="schedule" aria-haspopup="dialog" disabled><span id="scheduleTime">读取采集时间…</span><b>修改</b></button>
+<a href="/comments/logs">执行日志 →</a></nav>
 <header><h1>评论管理</h1><span id="summary" class="muted"></span></header>
 <div class="layout">
 <aside>
@@ -81,6 +91,16 @@ footer{padding:14px 22px}.empty{padding:68px 22px;text-align:center;color:var(--
 </section>
 </div>
 </main>
+<dialog id="scheduleDialog" aria-labelledby="scheduleTitle">
+<form id="scheduleForm">
+<h2 id="scheduleTitle">每日自动采集评论</h2>
+<label>采集时间（北京时间）<input id="dailyTime" type="time" required></label>
+<small id="scheduleHint"></small>
+<small>采集后生成处理建议。回复和删除仍需手动确认。</small>
+<small id="scheduleError" class="error" role="alert"></small>
+<div class="row"><button type="button" id="scheduleCancel">取消</button><button id="scheduleSave">保存时间</button></div>
+</form>
+</dialog>
 <dialog id="approval" aria-labelledby="planTitle">
 <div class="tools">
 <h2 id="planTitle">确认执行 TikTok 评论操作</h2>
@@ -113,6 +133,35 @@ async function api(path,body){
   const r=await fetch('/api/comments'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});
   const data=await r.json();if(!r.ok)throw Error(data.error||'请求失败');return data;
 }
+function showSchedule(data){
+  $('scheduleTime').textContent='每日 '+data.time+' 自动采集（北京时间）';
+  $('dailyTime').value=data.time;
+  $('scheduleHint').textContent=data.ran_today?'今天已运行，新时间从明天起生效。':'每天只自动采集一次。已过的时间从明天起生效。';
+}
+async function loadSchedule(edit=false){
+  $('schedule').disabled=true;
+  try{
+    showSchedule(await api('/schedule'));
+    if(edit){
+      $('scheduleError').textContent='';
+      $('scheduleDialog').showModal();
+    }
+  }catch{
+    $('scheduleTime').textContent='时间读取失败，点击重试';
+  }finally{$('schedule').disabled=false}
+}
+$('schedule').onclick=()=>loadSchedule(true);
+$('scheduleCancel').onclick=()=>$('scheduleDialog').close();
+$('scheduleForm').onsubmit=async e=>{
+  e.preventDefault();
+  $('scheduleSave').disabled=$('scheduleCancel').disabled=true;
+  try{
+    showSchedule(await api('/schedule',{time:$('dailyTime').value}));
+    $('scheduleDialog').close();
+  }catch(err){$('scheduleError').textContent=err.message}
+  finally{$('scheduleSave').disabled=$('scheduleCancel').disabled=false}
+};
+loadSchedule();
 function visible(){
   const q=$('windowSearch').value.trim().toLowerCase();
   return profiles.filter(p=>label(p).toLowerCase().includes(q));

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import sqlite3
 import threading
@@ -297,6 +298,7 @@ class PublishQueue:
             paused = self._get_meta(connection, "paused", "0") == "1"
             next_run_at = float(self._get_meta(connection, "next_run_at", "0") or 0)
             execution_mode = self._get_meta(connection, "execution_mode", "visible")
+            execution_order = self._get_meta(connection, "execution_order", "sequential")
             scheduled_at = float(self._get_meta(connection, "scheduled_at", "0") or 0)
         counts: dict[str, int] = {}
         for row in rows:
@@ -313,6 +315,7 @@ class PublishQueue:
             "counts": counts,
             "paused": paused,
             "execution_mode": execution_mode,
+            "execution_order": execution_order,
             "interval_seconds": self.interval_seconds,
             "next_run_at": next_run_at,
             "scheduled_at": scheduled_at,
@@ -382,8 +385,14 @@ class PublishQueue:
         except sqlite3.IntegrityError as exc:
             raise ValueError("该作品 ID 已关联其他任务") from exc
 
-    def control(self, action: str, execution_mode: str = "", scheduled_at: float = 0) -> dict[str, Any]:
+    def control(
+        self, action: str, execution_mode: str = "", scheduled_at: float = 0, execution_order: str = "sequential",
+    ) -> dict[str, Any]:
         with self._connect() as connection:
+            if action in ("resume", "schedule"):
+                if execution_order not in ("sequential", "random"):
+                    raise ValueError("不支持的执行顺序")
+                self._set_meta(connection, "execution_order", execution_order)
             if action == "pause":
                 self._set_meta(connection, "paused", "1")
                 self._set_meta(connection, "scheduled_at", "0")
@@ -542,9 +551,20 @@ class PublishQueue:
             if next_run_at > time.time():
                 return
             execution_mode = self._get_meta(connection, "execution_mode", "visible")
-            row = connection.execute(
-                "SELECT * FROM queue_tasks WHERE status='pending' ORDER BY position, id LIMIT 1"
-            ).fetchone()
+            random_order = self._get_meta(connection, "execution_order") == "random"
+            if random_order:
+                pending_ids = [r["id"] for r in connection.execute(
+                    "SELECT id FROM queue_tasks WHERE status='pending' ORDER BY position, id"
+                )]
+                if not pending_ids:
+                    return
+                row = connection.execute(
+                    "SELECT * FROM queue_tasks WHERE id=?", (random.choice(pending_ids),)
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM queue_tasks WHERE status='pending' ORDER BY position, id LIMIT 1"
+                ).fetchone()
             if not row:
                 return
             started_at = now_text()
@@ -583,7 +603,7 @@ class PublishQueue:
 
         # Photo completion means the Post click finished, not that the network request finished.
         if (status == "published" and task["platform"] == "tiktok" and task["content_type"] == "video"
-                and self.profile_closer and self._profile_block_complete(task)):
+                and self.profile_closer and (random_order or self._profile_block_complete(task))):
             try:
                 self.profile_closer(task)
             except Exception as exc:
@@ -595,7 +615,8 @@ class PublishQueue:
                 "UPDATE queue_tasks SET status=?, completed_at=?, error=?, result_url=?, skipped_hashtags=? WHERE id=?",
                 (status, now_text(), error, result_url, json.dumps(skipped_hashtags, ensure_ascii=False), task["id"]),
             )
-            self._set_meta(connection, "next_run_at", str(time.time() + self.interval_seconds))
+            interval = random.randint(10, 30) if random_order else self.interval_seconds
+            self._set_meta(connection, "next_run_at", str(time.time() + interval))
             if status == "needs_review" or close_failed:
                 self._set_meta(connection, "paused", "1")
 

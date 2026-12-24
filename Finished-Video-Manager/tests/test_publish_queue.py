@@ -3,6 +3,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import call, patch
 
 from finished_video_manager.publish_queue import PublishQueue
 
@@ -595,6 +596,64 @@ class PublishQueueTest(unittest.TestCase):
             self.assertEqual(calls, [("normal.mp4", "headless"), ("retry.mp4", "visible")])
             self.assertIn("profile-1", closed_profiles)
             self.assertEqual(queue.payload()["execution_mode"], "headless")
+
+    def test_random_order_draws_only_pending_tasks_after_each_delay(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            calls, closed = [], []
+            queue = PublishQueue(
+                Path(directory) / "queue.sqlite3", lambda item: calls.append(item["id"]) or {},
+                profile_closer=lambda item: closed.append(item["id"]),
+            )
+            first, second, third, canceled = queue.enqueue([task(str(i)) for i in range(4)])
+            queue.task_action(canceled, "cancel")
+            queue.control("resume", execution_order="random")
+            with (patch("time.time", return_value=100) as clock,
+                  patch("random.choice", side_effect=lambda ids: ids[-1]) as pick,
+                  patch("random.randint", side_effect=[10, 30]) as delay):
+                queue._execute_next()
+                self.assertEqual(queue.payload()["next_run_at"], 110)
+                clock.return_value = 109
+                queue._execute_next()
+                self.assertEqual(calls, [third])
+                clock.return_value = 110
+                queue._execute_next()
+                self.assertEqual(queue.payload()["next_run_at"], 140)
+                queue.control("pause")
+                clock.return_value = 140
+                queue._execute_next()
+                self.assertEqual(pick.call_args_list, [call([first, second, third]), call([first, second])])
+                self.assertEqual(delay.call_args_list, [call(10, 30), call(10, 30)])
+            self.assertEqual(calls, [third, second])
+            self.assertEqual(closed, calls)
+            self.assertEqual(queue.payload()["counts"], {"pending": 1, "published": 2, "canceled": 1})
+
+    def test_scheduled_random_order_survives_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            calls = []
+            queue = PublishQueue(path, lambda item: {})
+            _, last = queue.enqueue([task("first"), task("last")])
+            with patch("time.time", return_value=100) as clock, patch("random.choice", return_value=last) as pick:
+                queue.control("schedule", "headless", 200, execution_order="random")
+                queue = PublishQueue(path, lambda item: calls.append((item["id"], item["execution_mode"])) or {})
+                self.assertEqual(queue.payload()["execution_order"], "random")
+                queue._execute_next()
+                pick.assert_not_called()
+                clock.return_value = 200
+                queue._execute_next()
+            self.assertEqual(calls, [(last, "headless")])
+
+    def test_missing_order_defaults_to_sequential_and_invalid_order_cannot_start(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            queue = PublishQueue(Path(directory) / "queue.sqlite3", lambda item: {})
+            queue.enqueue([task("wait")])
+            self.assertEqual(queue.payload()["execution_order"], "sequential")
+            for action in ("resume", "schedule"):
+                with self.subTest(action=action), self.assertRaises(ValueError):
+                    queue.control(action, scheduled_at=time.time() + 60, execution_order="unknown")
+            self.assertTrue(queue.payload()["paused"])
+            self.assertEqual(queue.payload()["scheduled_at"], 0)
+            self.assertEqual(queue.control("resume")["execution_order"], "sequential")
 
     def test_executes_in_reordered_sequence_with_interval(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
