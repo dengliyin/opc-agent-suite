@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>视频数据 · OPC 控制台</title>
+<style>
+*{box-sizing:border-box}body{color-scheme:dark;margin:0;background:#0c1016;color:#eef2f8;font:14px/1.55 system-ui,sans-serif}
+main{max-width:1650px;margin:auto;padding:30px 3%}header,section,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,footer{justify-content:space-between}h1{margin:0;font-size:26px}small,p,summary,th,footer{color:#9eacbe}small{display:block;font-size:12px;margin-top:4px}
+a{color:#8abbff;text-decoration:none}a:hover{text-decoration:underline}
+button,input,select,.table{background:#171e28;border:1px solid #303b4c;border-radius:9px;color:inherit;padding:10px 14px;font:inherit}
+button,select,summary{cursor:pointer}button:hover{border-color:#83b7ff}button:disabled{opacity:.45;cursor:default}#sync{background:#82b7ff;color:#071527;font-weight:650}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:22px 0}
+#cards button{color:#a4b1c2;text-align:left}
+#cards button::before{content:'↘';float:right;color:#8abbff}
+#cards button[aria-pressed=true]{border-color:#82b7ff;background:#1a304b;color:#bcdcff}
+th button{background:none;border:0;padding:5px 0;color:inherit;font-weight:inherit}
+th button::after{content:' ↕';color:#91a5bb}
+th button:hover,th[aria-sort] button{color:#8abbff}
+th[aria-sort=descending] button::after{content:' ↓';color:inherit}
+th[aria-sort=ascending] button::after{content:' ↑';color:inherit}
+#detail{margin:0 0 12px;color:#bcdcff}
+strong{font-size:24px;color:white;display:block;font-variant-numeric:tabular-nums}
+input{flex:1;min-width:185px}select{max-width:100%}#account{max-width:min(380px,100%)}
+.table{overflow:auto;padding:0;max-height:58vh}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{padding:13px;text-align:right;white-space:nowrap;border-bottom:1px solid #293342}
+th{position:sticky;top:0;background:#202a37;font-weight:500}td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}
+td:first-child{white-space:normal;min-width:280px;max-width:415px;overflow-wrap:anywhere}tr:hover{background:#1e2836}
+td:nth-child(3){color:#77dfb3}footer{padding:14px 0}#log{white-space:pre-line;color:#ffd296;max-height:140px;overflow:auto}
+dialog{color:inherit;background:#101721;border:1px solid #354459;border-radius:15px;padding:22px;width:min(900px,94vw)}
+dialog::backdrop{background:#03070dcc}dialog h2{margin:0}dialog p{overflow-wrap:anywhere}
+dialog td:first-child{min-width:155px}dialog td:nth-child(2),dialog th:nth-child(2){text-align:right}
+dialog td:nth-child(3){color:inherit}.up,dialog td.up{color:#77dfb3}.down,dialog td.down{color:#ff9b93}
+.daily{display:block;margin-top:6px;color:#8abbff;padding:3px 9px;font-size:12px}
+nav{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-bottom:18px}
+nav a:first-child{margin-right:auto;color:#9eacbe}
+#schedule{background:none;border:0;padding:0;color:#9eacbe}
+#schedule b{color:#8abbff;font-weight:500;margin-left:8px}
+#scheduleDialog{width:min(390px,94vw)}
+#scheduleDialog label,#scheduleDialog .row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:18px}
+#dailyTime{flex:none}
+#scheduleDialog .row{justify-content:flex-end}
+#scheduleSave{background:#82b7ff;color:#071527;font-weight:650}
+#scheduleError{color:#ff9b93}
+</style>
+<main>
+<nav class="row"><a href="/">← 返回控制台</a>
+<button id="schedule" aria-haspopup="dialog" disabled><span id="scheduleTime">读取采集时间…</span><b>修改</b></button>
+<a href="/video-stats/logs">执行日志 →</a></nav>
+<h1>视频数据</h1>
+<p>TikTok Studio · 发布队列中的视频累计数据。数字下方为较前一天的净变化，按北京时间每日最后一次成功采集计算。缺少前一天记录时显示「—」。</p>
+<div id="cards" role="group" aria-label="按统计项查看视频明细"></div>
+<section>
+<select id="account" aria-label="账号"></select>
+<button id="sync" disabled>采集所选账号</button><button id="stop" hidden>本窗口完成后停止</button>
+<input id="search" placeholder="搜索成品、产品、国家或作品 ID">
+<select id="sort" aria-label="排序"><option value="completed_at">最新发布</option><option value="play_delta">新增播放最多</option><option value="like_delta">新增点赞最多</option><option value="comment_delta">新增评论最多</option></select>
+</section>
+<p id="status" role="status">正在读取发布记录…</p><div id="log"></div>
+<div id="detail" aria-live="polite"></div>
+<div class="table"><table><thead><tr><th>成品 / 作品 ID</th><th>发布账号 / 完成时间</th><th>播放量</th><th>点赞</th><th>评论</th><th>分享</th><th>收藏</th><th>采集时间</th></tr></thead><tbody></tbody></table></div>
+<footer><span id="info"></span><section><button id="prev">上一页</button><button id="next">下一页</button></section></footer>
+<dialog id="scheduleDialog" aria-labelledby="scheduleTitle">
+<form id="scheduleForm">
+<h2 id="scheduleTitle">每日自动采集视频数据</h2>
+<label>采集时间（北京时间）<input id="dailyTime" type="time" required></label>
+<small id="scheduleHint"></small>
+<small>自动采集全部已核对作品，保存每日变化。请与评论采集时间错开。</small>
+<small id="scheduleError" class="error" role="alert"></small>
+<div class="row"><button type="button" id="scheduleCancel">取消</button><button id="scheduleSave">保存时间</button></div>
+</form>
+</dialog>
+<dialog id="history">
+<header><h2>每日变化</h2><button id="closeHistory">关闭</button></header>
+<p id="videoTitle"></p>
+<small>北京时间 · 各日最后一次采集与前一天对比。首日或前一天未采集时，新增显示「—」。</small>
+<p id="historyStatus" role="status"></p>
+<div class="table"><table><thead><tr><th>采集时间</th><th>累计播放</th><th>新增播放</th><th>累计点赞</th><th>新增点赞</th><th>累计评论</th><th>新增评论</th></tr></thead><tbody id="days"></tbody></table></div>
+</dialog>
+</main>
+<script>
+const $=id=>document.getElementById(id), fmt=n=>n==null?'—':n.toLocaleString('zh-CN');
+let videos=[],page=0,busy=false,stop=false;
+const size=40, fields=['play_count','like_count','comment_count','share_count','favorite_count'];
+async function api(path,body){
+ const res=await fetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
+ const data=await res.json(); if(!res.ok)throw Error(data.error||'请求失败');return data;
+}
+function change(el,n){
+ el.textContent=(n>0?'+':'')+fmt(n);
+ el.className=n>0?'up':n<0?'down':'';
+}
+$('closeHistory').onclick=()=>$('history').close();
+async function showHistory(v){
+ const query=new URLSearchParams({profile_id:v.profile_id,post_id:v.post_id});
+ $('videoTitle').dataset.key=query.toString();
+ $('videoTitle').textContent=v.video_name+' · '+v.profile_name+' · '+v.post_id;
+ $('historyStatus').textContent='正在读取历史记录…';
+ $('days').replaceChildren();
+ $('history').showModal();
+ try{
+  const {days}=await api('video-stats/history?'+query);
+  if($('videoTitle').dataset.key!==query.toString())return;
+  $('historyStatus').textContent='共 '+days.length+' 天记录';
+  for(const day of days){
+   const tr=$('days').insertRow();
+   tr.insertCell().textContent=day.collected_at.slice(0,19);
+   for(const k of fields.slice(0,3)){
+    tr.insertCell().textContent=fmt(day[k]);
+    change(tr.insertCell(),day[k.replace('_count','_delta')]);
+   }
+  }
+ }catch(e){if($('videoTitle').dataset.key===query.toString())$('historyStatus').textContent=e.message}
+}
+function showSchedule(data){
+  $('scheduleTime').textContent='每日 '+data.time+' 自动采集（北京时间）';
+  $('dailyTime').value=data.time;
+  $('scheduleHint').textContent=data.ran_today?'今天已运行，新时间从明天起生效。':'每天只自动采集一次。已过的时间从明天起生效。';
+}
+async function loadSchedule(edit=false){
+  $('schedule').disabled=true;
+  try{
+    showSchedule(await api('video-stats/schedule'));
+    if(edit){
+      $('scheduleError').textContent='';
+      $('scheduleDialog').showModal();
+    }
+  }catch{
+    $('scheduleTime').textContent='时间读取失败，点击重试';
+  }finally{$('schedule').disabled=false}
+}
+$('schedule').onclick=()=>loadSchedule(true);
+$('scheduleCancel').onclick=()=>$('scheduleDialog').close();
+$('scheduleForm').onsubmit=async e=>{
+  e.preventDefault();
+  $('scheduleSave').disabled=$('scheduleCancel').disabled=true;
+  try{
+    showSchedule(await api('video-stats/schedule',{time:$('dailyTime').value}));
+    $('scheduleDialog').close();
+  }catch(err){$('scheduleError').textContent=err.message}
+  finally{$('scheduleSave').disabled=$('scheduleCancel').disabled=false}
+};
+loadSchedule();
+function selected(){return videos.filter(v=>!$('account').value||v.profile_id===$('account').value)}
+const sortHeaders=fields.map((field,i)=>{
+ const th=document.querySelector('main > .table thead tr').cells[i+2];
+ const button=document.createElement('button'),label=th.textContent;
+ const asc=field.replace('_count','_asc');
+ $('sort').add(new Option(label+'从高到低',field),2*i);
+ $('sort').add(new Option(label+'从低到高',asc),2*i+1);
+ button.textContent=label;
+ button.onclick=()=>{
+  $('sort').value=$('sort').value===field?asc:field;
+  page=0;render();
+ };
+ th.replaceChildren(button);
+ return th;
+});
+$('sort').value='play_count';
+const views=[
+ ['已发布',()=>true],
+ ['已采集',v=>!!v.collected_at],
+ ['待核对 ID',v=>!v.post_id],
+ ['累计播放',v=>v.play_count>0,'play_count'],
+ ['累计点赞',v=>v.like_count>0,'like_count'],
+ ['累计评论',v=>v.comment_count>0,'comment_count']
+];
+let active=0;
+views.forEach(([label,,metric],i)=>{
+ const card=document.createElement('button');
+ card.append(label,document.createElement('strong'));
+ card.onclick=()=>{
+  active=i;page=0;
+  if(metric)$('sort').value=metric;
+  render();
+  $('detail').scrollIntoView({block:'nearest'});
+ };
+ $('cards').append(card);
+});
+function render(){
+ const q=$('search').value.trim().toLowerCase(),order=$('sort').value;
+ const asc=order.endsWith('_asc'),key=order.replace('_asc','_count');
+ sortHeaders.forEach((th,i)=>{
+  if(fields[i]===key)th.setAttribute('aria-sort',asc?'ascending':'descending');
+  else th.removeAttribute('aria-sort');
+ });
+ const base=selected().filter(v=>[v.video_name,v.product_code,v.country,v.post_id].join(' ').toLowerCase().includes(q));
+ const [label,match,metric]=views[active];
+ const rows=base.filter(match);
+ rows.sort((a,b)=>{
+  if(key==='completed_at')return b[key].localeCompare(a[key]);
+  if(a[key]==null||b[key]==null)return Number(a[key]==null)-Number(b[key]==null);
+  return asc?a[key]-b[key]:b[key]-a[key];
+ });
+ const done=base.filter(v=>v.collected_at);
+ views.forEach(([,test,field],i)=>{
+  const card=$('cards').children[i];
+  const count=field?(done.length?done.reduce((sum,v)=>sum+v[field],0):null):base.filter(test).length;
+  card.querySelector('strong').textContent=fmt(count);
+  card.setAttribute('aria-pressed',String(active===i));
+ });
+ $('detail').textContent=label+' · 明细 '+fmt(rows.length)+' 条视频'+(metric?'（仅显示该项大于 0 的视频）':'');
+ const body=document.querySelector('tbody');body.replaceChildren();
+ for(const v of rows.slice(page*size,(page+1)*size)){
+  const tr=body.insertRow();
+  for(const [title,sub] of [[v.video_name,v.post_id||'待核对 ID'],[v.profile_name,v.completed_at.slice(0,19)]]){
+   const td=tr.insertCell(),small=document.createElement('small');small.textContent=sub;td.append(title,small);
+  }
+  if(v.collected_at){
+   const button=document.createElement('button');button.className='daily';button.textContent='每日变化';
+   button.onclick=()=>showHistory(v);tr.cells[0].append(button);
+  }
+  for(const k of fields){
+   const cell=tr.insertCell();cell.textContent=fmt(v[k]);
+   if(fields.indexOf(k)<3&&v.collected_at){
+    const delta=document.createElement('small');change(delta,v[k.replace('_count','_delta')]);cell.append(delta);
+   }
+  }
+  tr.insertCell().textContent=v.collected_at?.slice(0,19)||(v.post_id?'未采集':'待核对 ID');
+ }
+ $('info').textContent=rows.length?'共 '+rows.length+' 条 · 第 '+(page+1)+' / '+Math.ceil(rows.length/size)+' 页':'没有符合条件的作品';
+ $('prev').disabled=!page;$('next').disabled=(page+1)*size>=rows.length;
+ $('sync').textContent=$('account').value?'采集所选账号':'采集全部账号';
+ $('sync').disabled=busy||!selected().some(v=>v.post_id);
+ document.querySelector('.table').scrollTop=0;
+}
+async function load(){
+ videos=(await api('video-stats')).videos;
+ const select=$('account'),old=select.value;
+ const names=new Map(videos.map(v=>[v.profile_id,v.profile_name]));
+ let profiles=[];
+ try{profiles=(await api('comments/profiles')).profiles}catch{}
+ select.replaceChildren(new Option('全部账号',''));
+ // The profiles API already uses the finished-video manager's store and channel order.
+ for(const p of profiles){
+  if(names.delete(p.id))select.add(new Option(p.seq+' · '+p.name,p.id));
+ }
+ for(const [id,name] of [...names].sort((a,b)=>a[1].localeCompare(b[1],'zh',{numeric:true})))select.add(new Option(name,id));
+ select.value=old;if(select.selectedIndex<0)select.value='';
+ page=0;render();
+}
+$('sync').onclick=async()=>{
+ const groups=new Map(selected().filter(v=>v.post_id).map(v=>[v.profile_id,v.profile_name]));
+ if(groups.size>1&&!confirm('依次采集 '+groups.size+' 个比特浏览器窗口，请保持本页打开。搜索条件仅筛选展示结果。'))return;
+ busy=true;stop=false;$('account').disabled=true;$('stop').hidden=groups.size<2;$('log').textContent='';render();
+ let n=0,updated=0,issues=0;
+ for(const [profile_id,name] of groups){
+  if(stop)break;
+  $('status').textContent='正在采集 '+(++n)+' / '+groups.size+' · '+name;
+  try{
+   const r=await api('video-stats/sync',{profile_id});updated+=r.updated;
+   if(r.warning||r.updated<r.total){issues++;$('log').textContent+=name+' 更新 '+r.updated+'/'+r.total+' '+r.warning+'\n'}
+  }catch(e){issues++;$('log').textContent+=name+' · '+e.message+'\n'}
+ }
+ $('status').textContent='已处理 '+n+' 个账号，更新 '+updated+' 条作品，'+issues+' 个账号未完全更新。未更新的作品保留原数据。';
+ try{await load()}catch(e){$('log').textContent+=e.message}
+ busy=false;$('account').disabled=false;$('stop').hidden=true;render();
+};
+$('stop').onclick=()=>{stop=true};
+for(const id of ['account','search','sort'])$(id).oninput=()=>{page=0;render()};
+$('prev').onclick=()=>{page--;render()};$('next').onclick=()=>{page++;render()};
+load().then(()=>$('status').textContent='点击上方卡片查看明细，点击「已发布」返回全部。卡片和搜索仅筛选展示结果，采集仍按账号执行。').catch(e=>$('status').textContent=e.message);
+</script>
+</html>

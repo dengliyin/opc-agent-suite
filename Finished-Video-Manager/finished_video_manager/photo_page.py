@@ -306,7 +306,7 @@ PHOTO_PAGE_HTML = r"""<!doctype html>
       const protectedCount = groups.filter(group => protectedPhotoStatuses.has(group.queue_status)).length;
       photoEl('deleteSelectedPhotos').disabled = !!photoMutation || !groups.length || !!protectedCount;
       photoEl('photoSelectionCount').textContent = groups.length
-        ? `已勾选 ${groups.length} 组。加入队列会按勾选顺序执行。` : '勾选图文后可加入队列或批量删除。';
+        ? `已勾选 ${groups.length} 组。按勾选顺序入队，可在队列中选择执行顺序。` : '勾选图文后可加入队列或批量删除。';
       if (photoMutation === 'delete') setPhotoDeleteStatus('正在移至图文回收站…');
       else setPhotoDeleteStatus(protectedCount ? `有 ${protectedCount} 组正在排队、发布或待核对，不能删除。` : '', !!protectedCount);
       renderPhotoImageDeleteControls();

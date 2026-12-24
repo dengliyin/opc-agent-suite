@@ -24,6 +24,15 @@ const confirm = message => { confirmation = message; return confirmed; };
 const navigator = {clipboard:{writeText: async text => copied = text}};
 const calls = [];
 async function fetch(url, options) {
+  if (url === '/api/queue/verify/schedule' && !failure) {
+    const time = options.method === 'POST' ? JSON.parse(options.body).time : '01:00';
+    if (options.method) calls.push([url,options.method,JSON.parse(options.body)]);
+    return {ok:true,json:async () => ({time,ran_today:false,next_run:'2026-12-25 '+time})};
+  }
+  if (url === '/api/queue/verify/logs') {
+    return {ok:true,json:async () => ({runs:[{day:'2026-12-25',status:'finished',message:'<img>',
+      windows:[{profile_name:'<script>',total:4,done:4,matched:3,errors:1}]}]})};
+  }
   if (!options) {
     assert.equal(url, '/api/queue');
     return {ok:true,json:async () => queue};
@@ -37,7 +46,7 @@ async function fetch(url, options) {
 }
 (async () => {
   const videos = Array.from({length:21}, (_,i) => ({id:101+i, position:i+1, status:'published',profile_id:'p'+i%2}));
-  const post_id = '7721993232741174546';
+  const post_id = '1000000000000000002';
   const post = {post_id,post_url:'https://www.tiktok.com/@example/video/'+post_id};
   const matched = {...videos[0], id:122, ...post, verification_status:'matched'};
   const ambiguous = {...videos[0], id:123, verification_status:'ambiguous', verification_message:'同名 <作品>',
@@ -47,6 +56,28 @@ async function fetch(url, options) {
   queue = {tasks:[...videos,matched,ambiguous,...other]};
   selectTaskFilter('published');
   assert.equal(elements.verificationTools.hidden,false);
+  assert.equal(elements.dailyVerification.hidden,false);
+  await loadVerifyTime(true);
+  assert.ok(elements.verifyTimeDialog.open);
+  assert.match(elements.verifyTimeLabel.textContent,/每日 01:00 自动核对（北京时间）/);
+  assert.match(elements.verifyNextRun.textContent,/2026-12-25 01:00/);
+  elements.verifyTime.value = '01:30';
+  await loadQueue();
+  assert.equal(elements.verifyTime.value,'01:30');
+  failure = '时间无效';
+  await saveVerifyTime();
+  assert.ok(elements.verifyTimeDialog.open);
+  assert.equal(elements.verifyTimeError.textContent,failure);
+  calls.pop();
+  failure = '';
+  await saveVerifyTime();
+  assert.deepEqual(calls.pop(),['/api/queue/verify/schedule','POST',{time:'01:30'}]);
+  assert.match(elements.verifyTimeLabel.textContent,/每日 01:30/);
+  assert.ok(!elements.verifyTimeDialog.open);
+  await showVerifyLogs();
+  assert.ok(elements.verifyLogsDialog.open);
+  assert.match(elements.verifyRuns.innerHTML,/已完成[\s\S]*&lt;img&gt;[\s\S]*&lt;script&gt;.*匹配 3.*出错 1/);
+  elements.verifyLogsDialog.close();
   assert.match(elements.verifyAll.textContent,/22/);
   for (const item of other.slice(0,3)) {
     assert.doesNotMatch(rowHtml(item),/核对|copyPostId/);
@@ -75,6 +106,7 @@ async function fetch(url, options) {
   selectTaskFilter('pending');
   assert.equal(taskSelection.size,0);
   assert.ok(elements.verificationTools.hidden);
+  assert.ok(elements.dailyVerification.hidden);
   selectTaskFilter('published');
   confirmed = false;
   await verifyBatch(true);
