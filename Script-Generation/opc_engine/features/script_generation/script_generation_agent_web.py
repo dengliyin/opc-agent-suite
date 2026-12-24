@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from opc_shared.global_ai import load_profile, runtime_override_active, set_runtime_overrides
+from opc_shared.ui_theme import send_script_workbench_css, send_theme_css
 from opc_shared.vault_snapshot import cached_or_empty, load_snapshot, refresh_snapshot, save_snapshot
 
 from opc_engine.features.script_generation.generate_product_script import (
@@ -1049,27 +1050,6 @@ HTML_PAGE = r"""<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>脚本产出智能体</title>
   <style>
-    :root {
-      color-scheme: light;
-      --bg: #f5f5f7;
-      --panel: rgba(255, 255, 255, .82);
-      --panel-solid: #ffffff;
-      --ink: #1d1d1f;
-      --muted: #6e6e73;
-      --subtle: #8a8a8e;
-      --line: rgba(0, 0, 0, .11);
-      --line-soft: rgba(0, 0, 0, .065);
-      --line-strong: rgba(0, 0, 0, .18);
-      --control: rgba(255, 255, 255, .82);
-      --control-hover: #ffffff;
-      --blue: #007aff;
-      --blue-dark: #0068d6;
-      --red: #ff3b30;
-      --yellow: #ffcc00;
-      --green: #34c759;
-      --code: #1c1c1e;
-      --shadow: 0 18px 45px rgba(0, 0, 0, .08);
-    }
     * { box-sizing: border-box; }
     html { height: 100%; overflow: hidden; }
     ::selection { background: rgba(0, 122, 255, .18); }
@@ -1089,80 +1069,52 @@ HTML_PAGE = r"""<!doctype html>
       position: sticky;
       top: 0;
       z-index: 10;
-      height: 58px;
+      min-height: 76px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0 18px;
-      border-bottom: 1px solid rgba(0,0,0,.08);
-      background: rgba(245, 245, 247, .78);
-      backdrop-filter: saturate(180%) blur(18px);
-      -webkit-backdrop-filter: saturate(180%) blur(18px);
+      gap: 20px;
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--line);
     }
     .window-title { display: flex; align-items: center; min-width: 0; }
-    h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: 0; }
-    h2 { margin: 0 0 8px; font-size: 13px; font-weight: 700; color: #2c2c2e; }
-    label { display: block; margin: 8px 0 4px; color: var(--muted); font-size: 11px; font-weight: 650; }
+    h2 { margin: 0 0 8px; font-size: 17px; font-weight: 700; }
+    label { display: block; margin: 8px 0 4px; color: var(--muted); font-size: 12px; font-weight: 650; }
     input, select, textarea {
       width: 100%;
       min-width: 0;
-      border: 1px solid rgba(0,0,0,.11);
+      border: 1px solid var(--line);
       border-radius: 6px;
-      background: var(--control);
       color: var(--ink);
       padding: 6px 9px;
       font: inherit;
       font-size: 13px;
       outline: none;
-      box-shadow: 0 1px 0 rgba(255,255,255,.72) inset;
       transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
     }
     input, select { min-height: 32px; text-overflow: ellipsis; }
     textarea { resize: vertical; min-height: 120px; }
-    input:hover, select:hover, textarea:hover { background: var(--control-hover); }
-    input:focus, select:focus, textarea:focus {
-      background: var(--panel-solid);
-      border-color: rgba(0, 122, 255, .55);
-      box-shadow: 0 0 0 4px rgba(0, 122, 255, .12);
-    }
-    input::placeholder { color: var(--subtle); }
+    input::placeholder { color: var(--muted); }
     button {
       min-height: 32px;
-      border: 1px solid rgba(0,0,0,.10);
-      border-radius: 6px;
-      background: rgba(255, 255, 255, .78);
-      color: var(--ink);
       padding: 7px 11px;
       font-size: 12px;
       line-height: 1.2;
       font-weight: 650;
       cursor: pointer;
       white-space: nowrap;
-      box-shadow: 0 1px 0 rgba(255,255,255,.76) inset, 0 1px 2px rgba(0,0,0,.045);
       transition: background .16s ease, border-color .16s ease, color .16s ease, transform .12s ease, box-shadow .16s ease;
     }
-    button:hover { background: var(--panel-solid); border-color: var(--line-strong); }
     button:active { transform: scale(.98); }
-    button.primary { background: var(--blue); border-color: rgba(0,99,210,.4); color: #fff; box-shadow: 0 1px 0 rgba(255,255,255,.24) inset, 0 1px 2px rgba(0,0,0,.08); }
-    button.primary:hover { background: var(--blue-dark); border-color: var(--blue-dark); }
-    button.warn { background: rgba(0, 122, 255, .08); border-color: rgba(0, 122, 255, .18); color: var(--blue-dark); }
-    #saveBtn.primary {
-      background: rgba(255,255,255,.78);
-      border-color: var(--line);
-      color: var(--ink);
-      box-shadow: none;
-    }
-    #saveBtn.primary:hover { background: var(--panel-solid); border-color: var(--line-strong); }
     button:disabled { opacity: .55; cursor: not-allowed; }
     .app {
       position: relative;
       width: 100%;
       display: grid;
-      grid-template-columns: 310px minmax(0, 1fr);
-      gap: 12px;
-      padding: 12px;
-      max-width: none;
-      height: calc(100vh - 58px);
+      grid-template-rows: auto minmax(0, 1fr);
+      gap: 10px;
+      padding: 10px 18px;
+      max-width: 1800px;
       margin: 0 auto;
       overflow: hidden;
     }
@@ -1176,9 +1128,7 @@ HTML_PAGE = r"""<!doctype html>
       border: 1px solid var(--line);
       border-radius: 8px;
       box-shadow: var(--shadow);
-      padding: 12px;
-      backdrop-filter: saturate(180%) blur(20px);
-      -webkit-backdrop-filter: saturate(180%) blur(20px);
+      padding: 12px 16px;
       overflow: auto;
     }
     .panel > h2 {
@@ -1186,32 +1136,44 @@ HTML_PAGE = r"""<!doctype html>
       min-height: 30px;
       display: flex;
       align-items: center;
-      margin: -2px -12px 8px;
-      padding: 0 12px 8px;
-      border-bottom: 1px solid var(--line-soft);
-      background: rgba(255,255,255,.32);
+      margin: 0 0 10px;
     }
     .panel > .bar:first-child {
       flex: 0 0 auto;
       min-height: 30px;
-      margin: -2px -12px 8px;
-      padding: 0 12px 8px;
-      border-bottom: 1px solid var(--line-soft);
-      background: rgba(255,255,255,.32);
+      margin: 0 0 10px;
     }
     .panel > .bar:first-child h2 { margin: 0; }
-    .stack { display: grid; gap: 12px; align-content: stretch; min-width: 0; min-height: 0; }
-    .app > aside.stack {
-      height: 100%;
-      grid-template-rows: minmax(0, 1.5fr) minmax(0, .7fr);
+    .workbench {
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+      gap: 12px;
+      min-height: 0;
     }
-    .app > section.stack {
-      height: 100%;
-      grid-template-rows: minmax(0, 1.05fr) minmax(0, .95fr);
-    }
-    .app > section.stack > .panel:first-child {
+    .workspace {
+      display: grid;
+      grid-template-rows: auto minmax(270px, 1fr);
+      gap: 8px;
+      min-width: 0;
+      min-height: 0;
       overflow: auto;
     }
+    .input-panels {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .statusbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      min-height: 62px;
+      padding: 11px 14px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+    }
+    .statusbar .prompt-actions { margin-left: auto; }
     aside, section, main { min-width: 0; }
     .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
     .grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
@@ -1224,7 +1186,7 @@ HTML_PAGE = r"""<!doctype html>
       padding: 9px;
       border: 1px solid var(--line-soft);
       border-radius: 8px;
-      background: rgba(255,255,255,.48);
+      background: var(--surface-raised);
     }
     .check-row input[type="checkbox"] {
       width: 16px;
@@ -1239,8 +1201,9 @@ HTML_PAGE = r"""<!doctype html>
     .check-row small { display: block; color: var(--muted); font-size: 11px; line-height: 1.35; margin-top: 2px; }
     .result-grid {
       display: grid;
-      grid-template-columns: minmax(260px, .8fr) minmax(360px, 1.2fr);
-      gap: 12px;
+      grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 8px;
+      min-width: 0;
       min-height: 0;
     }
     .pathline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
@@ -1254,9 +1217,9 @@ HTML_PAGE = r"""<!doctype html>
       justify-content: center;
       gap: 4px;
       padding: 10px;
-      border: 1px dashed rgba(0,0,0,.22);
+      border: 1px dashed var(--line-strong);
       border-radius: 8px;
-      background: rgba(255,255,255,.55);
+      background: var(--surface-soft);
       color: var(--muted);
       text-align: center;
       cursor: pointer;
@@ -1265,14 +1228,14 @@ HTML_PAGE = r"""<!doctype html>
     }
     .drop-zone:hover,
     .drop-zone.dragover {
-      border-color: rgba(0,122,255,.55);
-      background: rgba(0,122,255,.08);
-      box-shadow: 0 0 0 4px rgba(0,122,255,.08);
+      border-color: var(--blue);
+      background: var(--accent-soft);
+      box-shadow: 0 0 0 4px var(--accent-soft);
     }
     .drop-zone.ready {
       border-style: solid;
-      border-color: rgba(0,122,255,.38);
-      background: rgba(0,122,255,.07);
+      border-color: var(--blue);
+      background: var(--accent-soft);
     }
     .drop-zone strong {
       display: block;
@@ -1287,7 +1250,7 @@ HTML_PAGE = r"""<!doctype html>
     .drop-zone span { font-size: 11px; }
     .drop-zone small {
       width: 100%;
-      color: var(--subtle);
+      color: var(--muted);
       font-size: 11px;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -1311,7 +1274,7 @@ HTML_PAGE = r"""<!doctype html>
       padding: 7px 8px;
       border: 1px solid var(--line-soft);
       border-radius: 8px;
-      background: rgba(255,255,255,.55);
+      background: var(--surface-soft);
       overflow: hidden;
     }
     .selected-file-text {
@@ -1332,7 +1295,7 @@ HTML_PAGE = r"""<!doctype html>
     .selected-file small {
       width: 100%;
       max-width: 100%;
-      color: var(--subtle);
+      color: var(--muted);
       font-size: 11px;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -1353,8 +1316,8 @@ HTML_PAGE = r"""<!doctype html>
       margin-top: 0;
       padding: 0 8px;
       align-items: center;
-      background: #ffffff;
-      border-color: rgba(0, 122, 255, .22);
+      background: var(--surface-soft);
+      border-color: var(--line);
     }
     .mutation-row .check-row input[type="checkbox"] {
       width: 16px;
@@ -1392,7 +1355,7 @@ HTML_PAGE = r"""<!doctype html>
       min-height: 30px;
       padding: 6px 8px;
       border: 1px solid var(--line);
-      background: rgba(255,255,255,.58);
+      background: var(--surface-soft);
       color: var(--muted);
       font-size: 11px;
       line-height: 1.35;
@@ -1408,7 +1371,7 @@ HTML_PAGE = r"""<!doctype html>
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      color: var(--subtle);
+      color: var(--muted);
     }
     .bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
     .chip {
@@ -1418,14 +1381,12 @@ HTML_PAGE = r"""<!doctype html>
       border: 1px solid var(--line);
       border-radius: 999px;
       padding: 5px 9px;
-      background: rgba(255, 255, 255, .70);
+      background: var(--surface-raised);
       color: var(--muted);
       font-size: 11px;
       font-weight: 650;
-      box-shadow: inset 0 1px 0 rgba(255,255,255,.65);
     }
-    .chip.ok { color: #1f7a3a; border-color: rgba(52,199,89,.24); background: rgba(52,199,89,.10); }
-    .chip.bad { color: #b42318; border-color: rgba(255,59,48,.24); background: rgba(255,59,48,.09); }
+    .opc-agent .chip.bad { color: var(--amber) !important; background: #2a2113 !important; border-color: #6b5228 !important; }
     .flow {
       display: grid;
       grid-template-columns: repeat(5, minmax(108px, 1fr));
@@ -1437,10 +1398,9 @@ HTML_PAGE = r"""<!doctype html>
       border: 1px solid var(--line);
       border-radius: 8px;
       padding: 8px 9px;
-      background: rgba(255, 255, 255, .62);
-      box-shadow: inset 0 1px 0 rgba(255,255,255,.72);
+      background: var(--surface-soft);
     }
-    .step strong { display: block; font-size: 12px; margin-bottom: 4px; color: #2c2c2e; }
+    .step strong { display: block; font-size: 12px; margin-bottom: 4px; color: var(--ink); }
     .step span { color: var(--muted); font-size: 12px; }
     .script-list {
       display: grid;
@@ -1463,18 +1423,18 @@ HTML_PAGE = r"""<!doctype html>
       border: 1px solid var(--line);
       border-radius: 8px;
       padding: 3px 7px;
-      background: rgba(255,255,255,.66);
+      background: var(--surface-soft);
       cursor: pointer;
       overflow: hidden;
     }
     .script-card:hover {
-      border-color: rgba(0,122,255,.34);
-      background: rgba(0,122,255,.06);
+      border-color: var(--blue);
+      background: var(--accent-soft);
     }
     .script-card.selected {
-      border-color: rgba(0,122,255,.55);
-      background: rgba(0,122,255,.10);
-      box-shadow: 0 0 0 3px rgba(0,122,255,.08);
+      border-color: var(--blue);
+      background: var(--accent-soft);
+      box-shadow: inset 3px 0 0 var(--blue);
     }
     .script-card input[type="checkbox"] {
       width: 16px;
@@ -1503,11 +1463,11 @@ HTML_PAGE = r"""<!doctype html>
       font-size: 11px;
     }
     .script-pill {
-      border: 1px solid rgba(0,122,255,.18);
+      border: 1px solid var(--line-strong);
       border-radius: 999px;
       padding: 2px 6px;
-      color: var(--blue-dark);
-      background: rgba(0,122,255,.08);
+      color: var(--blue);
+      background: var(--accent-soft);
       font-size: 11px;
       font-weight: 700;
       line-height: 1.25;
@@ -1524,8 +1484,9 @@ HTML_PAGE = r"""<!doctype html>
       align-items: center;
       height: 20px;
       border: 1px solid var(--line);
+      border-radius: 999px;
       padding: 0 6px;
-      background: #fff;
+      background: var(--surface-raised);
       color: var(--ink);
       font-size: 11px;
       font-weight: 780;
@@ -1533,23 +1494,27 @@ HTML_PAGE = r"""<!doctype html>
       white-space: nowrap;
     }
     .status-pill.done {
-      background: var(--accent);
+      color: var(--green);
+      background: #12271f;
+      border-color: #285a46;
     }
     .status-pill.todo {
-      background: #fff3c7;
-      color: #8b5e00;
+      color: var(--amber);
+      background: #2a2113;
+      border-color: #6b5228;
     }
     .status-pill.mutation {
-      background: var(--surface-soft);
+      color: var(--blue);
+      background: var(--accent-soft);
     }
     .tabs { display: flex; gap: 4px; padding: 3px; border-radius: 6px; background: rgba(118,118,128,.10); }
     button.tab { min-height: 28px; border: 0; background: transparent; box-shadow: none; }
-    button.tab:hover { background: rgba(255,255,255,.48); }
-    button.tab.active { color: var(--ink); background: var(--panel-solid); box-shadow: 0 1px 2px rgba(0,0,0,.10); }
+    button.tab:hover { background: var(--surface-raised); }
+    button.tab.active { color: var(--ink); background: var(--surface-raised); box-shadow: 0 1px 2px rgba(0,0,0,.10); }
     .editor {
       flex: 1 1 auto;
       min-height: 0;
-      background: rgba(255,255,255,.72);
+      background: var(--surface-soft);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 12px;
       line-height: 1.58;
@@ -1561,7 +1526,7 @@ HTML_PAGE = r"""<!doctype html>
       min-height: 0;
       max-height: none;
       overflow: auto;
-      background: var(--code);
+      background: #080b0f;
       color: #e8edf2;
       border: 1px solid var(--line);
       border-radius: 6px;
@@ -1571,9 +1536,9 @@ HTML_PAGE = r"""<!doctype html>
       overflow-wrap: anywhere;
     }
     ::-webkit-scrollbar { width: 10px; height: 10px; }
-    ::-webkit-scrollbar-thumb { background: rgba(0,0,0,.18); border: 3px solid transparent; border-radius: 999px; background-clip: content-box; }
+    ::-webkit-scrollbar-thumb { background: var(--line-strong); border: 3px solid transparent; border-radius: 999px; background-clip: content-box; }
     ::-webkit-scrollbar-track { background: transparent; }
-    .output-list { display: grid; gap: 8px; }
+    .output-list { display: grid; gap: 8px; min-height: 0; overflow: auto; }
     .output-root { margin: -2px 0 8px; }
     .output {
       display: grid;
@@ -1583,298 +1548,146 @@ HTML_PAGE = r"""<!doctype html>
       border: 1px solid var(--line);
       border-radius: 8px;
       padding: 9px 10px;
-      background: rgba(255, 255, 255, .62);
+      background: var(--surface-soft);
     }
     .output small, .meta { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
     .output-actions { display: flex; gap: 6px; align-items: center; }
-    /* Match the tkfastmoss agent workbench style: hard borders, warm grid background, dense controls. */
-    :root {
-      --bg:#f7f4ec;
-      --surface:#fffdf7;
-      --surface-soft:#f1eee5;
-      --ink:#101010;
-      --muted:#5f5b52;
-      --subtle:#8b867a;
-      --line:#151515;
-      --line-soft:rgba(16,16,16,.16);
-      --control:#ffffff;
-      --control-hover:#ffffff;
-      --blue:#101010;
-      --blue-dark:#000000;
-      --accent:#d9ff63;
-      --green:#1f7a42;
-      --red:#b32125;
-      --code:#111111;
-      --shadow:0 14px 0 rgba(16,16,16,.08);
+    @media (min-width: 1101px) and (min-height: 801px) {
+      body { display: flex; flex-direction: column; height: 100dvh; }
+      header { flex-shrink: 0; }
+      .app { flex: 1; min-height: 0; }
     }
-    body {
-      background:
-        linear-gradient(rgba(16,16,16,.035) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(16,16,16,.035) 1px, transparent 1px),
-        var(--bg) !important;
-      background-size:28px 28px !important;
-      color:var(--ink) !important;
+    @media (max-width: 1100px), (max-height: 800px) {
+      html, body { height: auto; overflow: auto; }
+      .app { height: auto; overflow: visible; }
+      .workbench { grid-template-columns: 1fr; }
+      .workspace { overflow: visible; }
+      .script-list { max-height: 440px; }
+      .result-grid { grid-template-rows: auto; }
+      .result-grid .panel { min-height: 220px; max-height: 420px; }
     }
-    header {
-      height:72px !important;
-      padding:0 22px !important;
-      background:rgba(255,253,247,.82) !important;
-      border-bottom:1px solid var(--line) !important;
-      box-shadow:none !important;
-      backdrop-filter:blur(14px) !important;
-      -webkit-backdrop-filter:blur(14px) !important;
-    }
-    h1 {
-      font-size:24px !important;
-      font-weight:820 !important;
-      line-height:1 !important;
-    }
-    .sub {
-      color:var(--muted) !important;
-      font-size:12px !important;
-      margin-top:7px !important;
-      text-transform:uppercase !important;
-    }
-    .app {
-      height:calc(100vh - 72px) !important;
-      padding:14px !important;
-      gap:14px !important;
-    }
-    .panel {
-      background:var(--surface) !important;
-      border:1px solid var(--line) !important;
-      border-radius:0 !important;
-      box-shadow:var(--shadow) !important;
-      backdrop-filter:none !important;
-      -webkit-backdrop-filter:none !important;
-      padding:12px !important;
-    }
-    .panel > h2,
-    .panel > .bar:first-child {
-      min-height:50px !important;
-      margin:-12px -12px 12px !important;
-      padding:10px 12px !important;
-      background:var(--surface-soft) !important;
-      border-bottom:1px solid var(--line) !important;
-    }
-    .panel > .bar:first-child h2,
-    h2 {
-      font-size:12px !important;
-      font-weight:820 !important;
-      color:var(--ink) !important;
-      text-transform:uppercase !important;
-    }
-    label {
-      color:var(--muted) !important;
-      font-size:11px !important;
-      font-weight:780 !important;
-      text-transform:uppercase !important;
-    }
-    input, select, textarea {
-      border:1px solid var(--line) !important;
-      border-radius:0 !important;
-      background:#fff !important;
-      color:var(--ink) !important;
-      box-shadow:none !important;
-    }
-    input:focus, select:focus, textarea:focus {
-      border-color:var(--line) !important;
-      box-shadow:4px 4px 0 var(--accent) !important;
-    }
-    .drop-zone,
-    .selected-file,
-    .check-row,
-    .script-card,
-    .output {
-      border:1px solid var(--line) !important;
-      border-radius:0 !important;
-      background:#fff !important;
-      box-shadow:none !important;
-    }
-    .drop-zone:hover,
-    .drop-zone.dragover,
-    .drop-zone.ready,
-    .script-card:hover {
-      border-color:var(--line) !important;
-      background:#fffef4 !important;
-      box-shadow:4px 4px 0 rgba(16,16,16,.13) !important;
-    }
-    .script-card.selected {
-      background:var(--accent) !important;
-      border-color:var(--line) !important;
-      box-shadow:4px 4px 0 rgba(16,16,16,.20) !important;
-    }
-    .chip,
-    .script-pill,
-    .status-pill {
-      border:1px solid var(--line) !important;
-      border-radius:0 !important;
-      background:var(--surface) !important;
-      color:var(--ink) !important;
-      box-shadow:3px 3px 0 rgba(16,16,16,.12) !important;
-      font-weight:780 !important;
-    }
-    .chip.ok,
-    .script-card.selected .script-pill {
-      background:var(--accent) !important;
-      color:#0b0b0b !important;
-    }
-    .chip.bad {
-      background:#fff3c7 !important;
-      color:#8b5e00 !important;
-    }
-    button {
-      border:1px solid var(--line) !important;
-      border-radius:0 !important;
-      background:#fff !important;
-      color:var(--ink) !important;
-      box-shadow:3px 3px 0 rgba(16,16,16,.13) !important;
-      font-weight:820 !important;
-    }
-    button:hover {
-      background:var(--accent) !important;
-      box-shadow:4px 4px 0 rgba(16,16,16,.2) !important;
-      transform:none !important;
-    }
-    button:active {
-      transform:translate(2px,2px) !important;
-      box-shadow:1px 1px 0 rgba(16,16,16,.2) !important;
-    }
-    button.primary {
-      background:var(--ink) !important;
-      color:#fff !important;
-      box-shadow:4px 4px 0 var(--accent) !important;
-    }
-    button.primary:hover {
-      background:#000 !important;
-      color:#fff !important;
-    }
-    button.warn {
-      color:var(--ink) !important;
-      background:#fff !important;
-    }
-    pre {
-      background:var(--code) !important;
-      color:#f7f4ec !important;
-      border:1px solid var(--line) !important;
-      border-radius:0 !important;
-      box-shadow:inset 0 0 0 1px rgba(255,255,255,.05) !important;
-    }
-    @media (max-width: 980px) {
-      html, body { overflow: auto; height: auto; }
-      .app { grid-template-columns: 1fr; height: auto; overflow: visible; }
-      .app > aside.stack, .app > section.stack { height: auto; grid-template-rows: none; }
-      .flow, .grid3, .result-grid { grid-template-columns: 1fr; }
-      header { height: auto; padding: 14px; align-items: flex-start; gap: 10px; flex-direction: column; }
-    }
-    @media (max-width: 560px) {
-      .app { padding: 16px 14px; }
-      .grid2 { grid-template-columns: 1fr; }
-      button { padding-inline: 10px; }
+    @media (max-width: 700px) {
+      header { position: static; min-height: 0; padding: 12px 16px; gap: 10px; }
+      .app { padding: 10px 14px; }
+      .input-panels { grid-template-columns: 1fr; }
+      .statusbar .prompt-actions { margin-left: 0; }
+      .script-card { grid-template-columns: auto minmax(0, 1fr) auto; }
+      .script-card .script-pill { display: none; }
+      .output { grid-template-columns: 1fr; }
     }
   </style>
+  <link rel="stylesheet" href="/opc-theme.css?v=20260828-contrast1">
+  <link rel="stylesheet" href="/script-workbench.css?v=1">
 </head>
-<body>
+<body class="opc-agent opc-script-workbench">
   <header>
     <div class="window-title">
       <div>
         <h1>脚本产出智能体</h1>
-        <div class="sub">Product MD · Hot Script · Clone / Mutation · Obsidian Output</div>
+        <p>选择参考脚本与产品资料，生成复刻或裂变脚本。</p>
       </div>
     </div>
-    <div class="bar">
-      <select id="contentLine" aria-label="内容线路" style="width:160px"><option value="pure_ai">纯 AI 视频</option><option value="hybrid">AI＋实拍混剪</option></select>
-      <span id="apiChip" class="chip">API Key</span>
-      <button id="openPromptBtn">复刻提示词</button>
-      <button id="openMutationPromptBtn">裂变提示词</button>
-      <button id="openMistakeBookBtn">错题本</button>
-      <span id="jobChip" class="chip">空闲</span>
-    </div>
+    <nav class="opc-header-actions">
+      <a class="opc-home-link" href="http://localhost:8888/">返回控制台</a>
+      <a class="opc-home-link" href="http://localhost:9994/" target="_blank" rel="noreferrer">打开脚本适配</a>
+    </nav>
   </header>
   <main class="app">
-    <aside class="stack">
-      <section class="panel task-panel">
-        <h2>任务输入</h2>
-        <div id="materialTypeRow" hidden><label>混剪片段类型</label><select id="materialType"><option value="混剪-钩子">钩子</option><option value="混剪-CTA">CTA</option></select></div>
-        <label>产品信息库</label>
-        <select id="productSelect"></select>
-        <input id="productDoc" type="hidden" />
-        <label>当前爆款脚本</label>
-        <div id="referenceDrop" class="selected-file">
-          <div class="selected-file-text">
-            <strong id="referenceDropTitle">未选择爆款脚本</strong>
-            <small id="referenceDropPath">未选择</small>
-          </div>
-          <button id="openReferenceBtn" disabled>打开脚本</button>
+    <div class="statusbar">
+      <select id="contentLine" aria-label="内容线路" style="width:160px"><option value="pure_ai">纯 AI 视频</option><option value="hybrid">AI＋实拍混剪</option></select>
+      <span id="apiChip" class="chip">API Key</span>
+      <span id="jobChip" class="chip">空闲</span>
+      <div class="bar prompt-actions">
+        <button id="openPromptBtn">复刻提示词</button>
+        <button id="openMutationPromptBtn">裂变提示词</button>
+        <button id="openMistakeBookBtn">错题本</button>
+      </div>
+    </div>
+    <div class="workbench">
+      <div class="workspace">
+        <div class="input-panels">
+          <section class="panel task-panel">
+            <h2>任务输入</h2>
+            <div id="materialTypeRow" hidden><label>混剪片段类型</label><select id="materialType"><option value="混剪-钩子">钩子</option><option value="混剪-CTA">CTA</option></select></div>
+            <label>产品信息库</label>
+            <select id="productSelect"></select>
+            <input id="productDoc" type="hidden" />
+            <label>当前爆款脚本</label>
+            <div id="referenceDrop" class="selected-file">
+              <div class="selected-file-text">
+                <strong id="referenceDropTitle">未选择爆款脚本</strong>
+                <small id="referenceDropPath">未选择</small>
+              </div>
+              <button id="openReferenceBtn" disabled>打开脚本</button>
+            </div>
+            <input id="referencePath" type="hidden" />
+            <div class="grid2 variable-row">
+              <div>
+                <label>国家/地区</label>
+                <select id="scriptCountry"></select>
+              </div>
+              <div>
+                <label>目标语言</label>
+                <select id="targetLanguage"></select>
+              </div>
+            </div>
+            <div class="grid2 mutation-row">
+              <div class="check-row">
+                <input id="enableMutation" type="checkbox" />
+                <div>
+                  <strong>是否裂变</strong>
+                  <small>只基于已复刻脚本裂变</small>
+                </div>
+              </div>
+              <div>
+                <label>裂变数量</label>
+                <input id="mutationVariants" type="number" min="1" step="1" placeholder="默认 3" />
+              </div>
+            </div>
+            <div id="mutationSourceHint" class="mutation-source-hint"></div>
+            <input id="outputDir" type="hidden" />
+          </section>
+          <section class="panel">
+            <h2>模型设置</h2>
+            <label>API Key</label>
+            <input id="apiKey" type="password" placeholder="留空则保留本地已保存密钥或使用环境变量" />
+            <label>Base URL</label>
+            <input id="baseUrl" placeholder="https://api.deepseek.com" />
+            <label>模型</label>
+            <input id="modelName" placeholder="deepseek-v4-pro" />
+            <div class="grid2">
+              <div>
+                <label>超时秒数</label>
+                <input id="timeout" type="number" min="1" step="1" />
+              </div>
+              <div>
+                <label>最大输出 token</label>
+                <input id="maxTokens" type="number" min="1" step="1" />
+              </div>
+            </div>
+          </section>
         </div>
-        <input id="referencePath" type="hidden" />
-        <div class="grid2 variable-row">
-          <div>
-            <label>国家/地区</label>
-            <select id="scriptCountry"></select>
-          </div>
-          <div>
-            <label>目标语言</label>
-            <select id="targetLanguage"></select>
-          </div>
-        </div>
-        <div class="grid2 mutation-row">
-          <div class="check-row">
-            <input id="enableMutation" type="checkbox" />
-            <div>
-              <strong>是否裂变</strong>
-              <small>只基于已复刻脚本裂变</small>
+        <section class="panel">
+          <div class="bar" style="justify-content:space-between;">
+            <h2>爆款脚本列表</h2>
+            <div class="bar">
+              <span class="chip" id="scriptCountChip">0 个脚本</span>
+              <button id="selectAllMutationsBtn" disabled>全选</button>
+              <button class="warn" id="clearMutationsBtn" disabled>清除裂变脚本</button>
+              <button id="refreshScriptsBtn">扫描资料库</button>
             </div>
           </div>
-          <div>
-            <label>裂变数量</label>
-            <input id="mutationVariants" type="number" min="1" step="1" placeholder="默认 3" />
+          <div id="selectedScriptMeta" class="meta" style="margin-bottom:8px;">请先选择产品，再选择该产品目录下的爆款脚本。</div>
+          <div id="referenceList" class="script-list"></div>
+          <div class="bar" style="margin-top:10px;">
+            <button id="saveBtn">保存配置</button>
+            <button class="warn" id="dryRunBtn">Dry-run</button>
+            <button class="primary" id="runBtn">生成脚本</button>
+            <span class="meta" id="configMeta"></span>
           </div>
-        </div>
-        <div id="mutationSourceHint" class="mutation-source-hint"></div>
-        <input id="outputDir" type="hidden" />
-      </section>
-      <section class="panel">
-        <h2>模型设置</h2>
-        <label>API Key</label>
-        <input id="apiKey" type="password" placeholder="留空则保留本地已保存密钥或使用环境变量" />
-        <label>Base URL</label>
-        <input id="baseUrl" placeholder="https://api.deepseek.com" />
-        <label>模型</label>
-        <input id="modelName" placeholder="deepseek-v4-pro" />
-        <div class="grid2">
-          <div>
-            <label>超时秒数</label>
-            <input id="timeout" type="number" min="1" step="1" />
-          </div>
-          <div>
-            <label>最大输出 token</label>
-            <input id="maxTokens" type="number" min="1" step="1" />
-          </div>
-        </div>
-      </section>
-    </aside>
-    <section class="stack">
-      <section class="panel">
-        <div class="bar" style="justify-content:space-between;">
-          <h2>爆款脚本列表</h2>
-          <div class="bar">
-            <span class="chip" id="scriptCountChip">0 个脚本</span>
-            <button id="selectAllMutationsBtn" disabled>全选</button>
-            <button class="warn" id="clearMutationsBtn" disabled>清除裂变脚本</button>
-            <button id="refreshScriptsBtn">扫描资料库</button>
-          </div>
-        </div>
-        <div id="selectedScriptMeta" class="meta" style="margin-bottom:8px;">请先选择产品，再选择该产品目录下的爆款脚本。</div>
-        <div id="referenceList" class="script-list"></div>
-        <div class="bar" style="margin-top:10px;">
-          <button class="primary" id="saveBtn">保存配置</button>
-          <button class="warn" id="dryRunBtn">Dry-run</button>
-          <button class="primary" id="runBtn">生成脚本</button>
-          <span class="meta" id="configMeta"></span>
-        </div>
-      </section>
-      <section class="result-grid">
+        </section>
+      </div>
+      <aside class="result-grid">
         <div class="panel">
           <h2>运行日志</h2>
           <pre id="logs"></pre>
@@ -1890,8 +1703,8 @@ HTML_PAGE = r"""<!doctype html>
           <div id="outputRoot" class="meta output-root">输出区加载中</div>
           <div id="outputs" class="output-list"></div>
         </div>
-      </section>
-    </section>
+      </aside>
+    </div>
   </main>
   <script>
     const $ = (id) => document.getElementById(id);
@@ -2578,6 +2391,10 @@ class ScriptGenerationWebHandler(BaseHTTPRequestHandler):
         try:
             if parsed.path in {"/", "/script"}:
                 text_response(self, 200, HTML_PAGE.replace("__SCRIPT_OUTPUT_SOURCE_ROOT__", SCRIPT_OUTPUT_SOURCE_ROOT.as_posix()))
+            elif parsed.path == "/opc-theme.css":
+                send_theme_css(self)
+            elif parsed.path == "/script-workbench.css":
+                send_script_workbench_css(self)
             elif parsed.path == "/health":
                 json_response(self, 200, {"status": "ok"})
             elif parsed.path == "/api/config":

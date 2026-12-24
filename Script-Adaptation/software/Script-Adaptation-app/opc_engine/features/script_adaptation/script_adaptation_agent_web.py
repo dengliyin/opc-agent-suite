@@ -29,6 +29,7 @@ from opc_shared.script_provenance import (
     file_fingerprint,
     write_adaptation_provenance,
 )
+from opc_shared.ui_theme import send_script_workbench_css, send_theme_css
 from opc_shared.vault_snapshot import cached_or_empty, incremental_records, load_snapshot, refresh_snapshot
 
 from opc_engine.core.project_assets import (
@@ -3073,111 +3074,85 @@ HTML = r"""<!doctype html>
   <title>脚本适配智能体</title>
   <style>
     :root {
-      color-scheme:light;
-      --bg:#f7f4ec;
-      --surface:#fffdf7;
-      --surface-soft:#f1eee5;
-      --panel:var(--surface);
-      --panel-solid:var(--surface);
-      --panel-raised:var(--surface-soft);
-      --ink:#101010;
-      --muted:#5f5b52;
-      --subtle:#8b867a;
-      --line:#151515;
-      --line-soft:rgba(16,16,16,.16);
-      --blue:#d9ff63;
-      --blue-pressed:#c9f04f;
-      --green:#1f7a42;
-      --amber:#8b5e00;
-      --red:#b32125;
-      --code:#111;
-      --shadow:0 14px 0 rgba(16,16,16,.08);
-      --glow:4px 4px 0 var(--blue);
+      --code:#080b0f;
+      --field:#0d1116;
+      --positive-soft:#12271f;
+      --warning-soft:#2a2113;
+      --danger-soft:#26191c;
+      --subtle:var(--muted);
     }
     * { box-sizing:border-box; }
-    html { height:100%; overflow:hidden; }
     body {
       margin:0;
-      height:100%;
-      overflow:hidden;
-      background:
-        linear-gradient(rgba(16,16,16,.035) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(16,16,16,.035) 1px, transparent 1px),
-        var(--bg);
-      background-size:28px 28px;
       color:var(--ink);
       font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Arial,"PingFang SC","Microsoft YaHei",sans-serif;
-      letter-spacing:0;
-      -webkit-font-smoothing:antialiased;
     }
     header {
       position:sticky;
       top:0;
       z-index:5;
-      height:72px;
+      min-height:76px;
       display:flex;
       align-items:center;
       justify-content:space-between;
-      padding:0 22px;
-      background:rgba(255,253,247,.82);
+      padding:12px 20px;
+      gap:14px;
       border-bottom:1px solid var(--line);
       backdrop-filter:blur(14px);
       -webkit-backdrop-filter:blur(14px);
     }
-    h1 { margin:0; font-size:24px; font-weight:820; letter-spacing:0; line-height:1; }
-    .sub { color:var(--muted); font-size:12px; margin-top:7px; text-transform:uppercase; }
-    .statusBar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; justify-content:flex-end; }
+    .statusBar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; min-height:62px; margin-bottom:10px; padding:11px 14px; border:1px solid var(--line); border-radius:11px; }
+    .statusBar label { margin:0; }
+    #apiBadge { margin-left:auto; }
     .badge {
       border:1px solid var(--line);
-      border-radius:0;
       padding:6px 10px;
       font-size:11px;
       font-weight:780;
       background:var(--surface);
       color:var(--ink);
       white-space:nowrap;
-      box-shadow:3px 3px 0 rgba(16,16,16,.12);
     }
-    .badge.ok { color:var(--ink); background:var(--blue); border-color:var(--line); }
-    .badge.warn { color:var(--amber); background:#fff3c7; border-color:var(--line); }
+    .badge.warn { color:var(--amber); background:var(--warning-soft); border-color:#6b5228; }
     main {
-      display:grid;
-      grid-template-columns:300px minmax(330px, 1fr) 360px;
-      gap:14px;
-      padding:14px;
-      height:calc(100vh - 72px);
-      overflow:hidden;
+      max-width:1800px;
+      margin:auto;
+      padding:10px 18px;
     }
-    section {
-      background:var(--panel);
+    .adaptLayout {
+      display:grid;
+      grid-template-columns:minmax(0, 1.25fr) minmax(0, 1fr);
+      gap:12px;
+    }
+    .adaptWorkspace { display:flex; flex-direction:column; gap:8px; min-width:0; min-height:0; }
+    .adaptWorkspace .libraryPanel { flex:1; min-height:310px; }
+    .adaptLayout .panel {
       border:1px solid var(--line);
-      border-radius:0;
       min-width:0;
-      box-shadow:var(--shadow);
-      position:relative;
       overflow:hidden;
       display:flex;
       flex-direction:column;
       min-height:0;
     }
     .panelHead {
-      min-height:50px;
-      padding:10px 12px;
-      border-bottom:1px solid var(--line);
+      min-height:48px;
+      padding:9px 16px;
       display:flex;
       align-items:center;
       justify-content:space-between;
+      flex-wrap:wrap;
       gap:10px;
-      background:var(--surface-soft);
     }
-    h2 { margin:0; font-size:12px; font-weight:820; color:var(--ink); text-transform:uppercase; }
+    h2 { margin:0; font-size:17px; font-weight:750; color:var(--ink); }
     .panelBody {
-      padding:10px;
+      padding:10px 16px;
       min-height:0;
       flex:1;
       overflow:hidden;
     }
-    .configBody { overflow:auto; }
+    .configBody { overflow:visible; }
+    .configFields { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+    .modelOptions { display:grid; grid-template-columns:minmax(0,1fr) 85px auto; gap:10px; align-items:end; margin-top:4px; }
     .scriptBody {
       display:flex;
       flex-direction:column;
@@ -3187,7 +3162,7 @@ HTML = r"""<!doctype html>
       display:flex;
       flex-direction:column;
       gap:8px;
-      overflow:hidden;
+      overflow:auto;
     }
     label {
       display:block;
@@ -3195,34 +3170,28 @@ HTML = r"""<!doctype html>
       font-size:11px;
       font-weight:780;
       margin:8px 0 4px;
-      text-transform:uppercase;
     }
     input, textarea, select {
       width:100%;
       border:1px solid var(--line);
-      border-radius:0;
-      background:#fff;
+      border-radius:10px;
+      background:var(--field);
       color:var(--ink);
       font:inherit;
       font-size:13px;
       padding:8px 9px;
       outline:none;
       box-shadow:none;
-      transition:box-shadow .15s ease, background .15s ease, transform .12s ease;
-    }
-    input:focus, textarea:focus, select:focus {
-      background:#fff;
-      box-shadow:4px 4px 0 var(--blue);
     }
     .readonlyValue {
       width:100%;
       border:1px solid var(--line);
-      border-radius:0;
-      background:#fff;
+      border-radius:10px;
+      background:var(--field);
       color:var(--ink);
       font-size:13px;
       padding:7px 8px;
-      min-height:32px;
+      min-height:34px;
       display:flex;
       align-items:center;
     }
@@ -3253,23 +3222,22 @@ HTML = r"""<!doctype html>
       align-items:center;
       justify-content:center;
       gap:6px;
-      flex:1 1 64px;
-      min-width:0;
-      min-height:32px;
+      flex:0 0 auto;
+      min-height:34px;
       padding:6px 8px;
       margin:0;
       border:1px solid var(--line);
-      border-radius:0;
-      background:#fff;
+      border-radius:9px;
+      background:var(--field);
       color:var(--ink);
-      font-size:13px;
+      font-size:12px;
       font-weight:700;
-      cursor:default;
+      cursor:pointer;
     }
+    .radioOption:has(input:checked) { background:var(--accent-soft); border-color:var(--blue); }
     .radioOption input {
       width:auto;
       margin:0;
-      accent-color:var(--ink);
     }
     .scriptLibrary {
       flex:1 1 auto;
@@ -3277,22 +3245,25 @@ HTML = r"""<!doctype html>
       display:flex;
       flex-direction:column;
       border:1px solid var(--line);
-      border-radius:0;
+      border-radius:10px;
       overflow:hidden;
-      background:#fff;
+      background:var(--field);
     }
     .libraryHead {
+      flex:0 0 auto;
       min-height:34px;
       padding:7px 9px;
       display:flex;
       align-items:center;
-      justify-content:space-between;
+      justify-content:flex-start;
+      flex-wrap:wrap;
       gap:8px;
       border-bottom:1px solid var(--line);
       font-size:12px;
       font-weight:700;
       color:var(--ink);
     }
+    #libraryTitle { flex:1 0 100%; }
     .libraryRoot {
       color:var(--muted);
       font-size:10px;
@@ -3300,7 +3271,8 @@ HTML = r"""<!doctype html>
       overflow:hidden;
       text-overflow:ellipsis;
       white-space:nowrap;
-      max-width:62%;
+      flex:1 1 160px;
+      min-width:0;
     }
     .products {
       flex:1 1 auto;
@@ -3312,18 +3284,16 @@ HTML = r"""<!doctype html>
       gap:6px;
     }
     .productPicker {
-      flex:0 0 80px;
-      min-height:80px;
-      max-height:80px;
+      flex:0 0 auto;
       display:grid;
       grid-template-columns:minmax(0, 1fr) auto;
       gap:8px;
       align-items:end;
       padding:8px 10px;
-      border:1px solid var(--line);
-      border-radius:0;
-      background:var(--surface-soft);
+      border-bottom:1px solid var(--line);
+      background:var(--soft);
     }
+    .productPicker > div { min-width:0; }
     .productPicker label {
       margin:0 0 4px;
     }
@@ -3338,8 +3308,8 @@ HTML = r"""<!doctype html>
       gap:7px;
       padding:7px 10px;
       border:1px solid var(--line);
-      border-radius:0;
-      background:#fff;
+      border-radius:9px;
+      background:var(--field);
       color:var(--ink);
       font-size:12px;
       font-weight:750;
@@ -3348,13 +3318,9 @@ HTML = r"""<!doctype html>
     .currentProductSelect input {
       width:auto;
       margin:0;
-      accent-color:var(--ink);
     }
     .productGroup {
       flex:1 1 auto;
-      border:1px solid var(--line);
-      border-radius:0;
-      background:#fff;
       overflow:hidden;
       min-height:0;
       display:flex;
@@ -3365,12 +3331,13 @@ HTML = r"""<!doctype html>
       padding:8px 10px;
       display:flex;
       align-items:center;
+      flex-wrap:wrap;
       justify-content:space-between;
       gap:8px;
       font-size:12px;
       font-weight:700;
       border-bottom:1px solid var(--line);
-      background:var(--surface-soft);
+      background:var(--soft);
     }
     .productMain {
       min-width:0;
@@ -3385,7 +3352,6 @@ HTML = r"""<!doctype html>
       white-space:nowrap;
     }
     .productStats {
-      flex:0 0 auto;
       display:flex;
       align-items:center;
       gap:5px;
@@ -3398,34 +3364,35 @@ HTML = r"""<!doctype html>
       align-items:center;
       gap:4px;
       border:1px solid var(--line);
-      background:#fff;
+      border-radius:7px;
+      background:var(--field);
+      margin:0;
       padding:2px 6px;
       font-size:10px;
       font-weight:700;
       white-space:nowrap;
       cursor:pointer;
     }
-    .hideAdaptedToggle.active { background:#f4ffd1; }
+    .hideAdaptedToggle.active { background:var(--accent-soft); border-color:var(--blue); color:var(--ink); }
     .hideAdaptedToggle input {
       width:auto;
       margin:0;
-      accent-color:var(--ink);
     }
     .productCount {
       flex:0 0 auto;
       color:var(--ink);
-      background:var(--blue);
+      background:var(--surface-raised);
       border-radius:999px;
       padding:2px 7px;
       font-size:10px;
       font-weight:750;
     }
-    .productCount.done { color:var(--green); background:#e9f7e7; }
-    .productCount.todo { color:var(--amber); background:#fff3c7; }
-    .productCount.invalid { color:var(--red); background:#ffe2df; }
+    .productCount.done { color:var(--green); background:var(--positive-soft); }
+    .productCount.todo { color:var(--amber); background:var(--warning-soft); }
+    .productCount.invalid { color:var(--red); background:var(--danger-soft); }
     .countryBadge {
-      color:var(--ink);
-      background:var(--blue);
+      color:var(--blue);
+      background:var(--accent-soft);
       border-radius:999px;
       padding:1px 6px;
       font-size:10px;
@@ -3437,7 +3404,7 @@ HTML = r"""<!doctype html>
       display:flex;
       flex-direction:column;
       gap:6px;
-      padding:4px;
+      padding:8px;
       overflow:auto;
       min-height:0;
     }
@@ -3445,9 +3412,9 @@ HTML = r"""<!doctype html>
       width:100%;
       text-align:left;
       border:1px solid var(--line-soft);
-      background:#fff;
-      box-shadow:none;
-      border-radius:0;
+      background:var(--surface);
+      border-radius:10px;
+      margin:0;
       padding:6px 8px;
       color:var(--ink);
       display:grid;
@@ -3459,27 +3426,29 @@ HTML = r"""<!doctype html>
       cursor:pointer;
       min-height:34px;
     }
-    .scriptItem:hover { background:#fbffe8; border-color:var(--line); }
+    .scriptItem:hover { background:var(--soft); border-color:var(--line-strong); }
     .scriptItem.active {
-      background:#f4ffd1;
+      background:var(--accent-soft);
+      border-color:var(--blue);
+      box-shadow:inset 3px 0 0 var(--blue);
       color:var(--ink);
       font-weight:750;
     }
     .scriptItem.running,
     .scriptItem.retrying {
-      background:#f4ffd1;
-      border-color:var(--line);
+      background:var(--accent-soft);
+      border-color:#365d92;
     }
     .scriptItem.completed {
-      background:#eff9ec;
+      background:var(--positive-soft);
       border-color:var(--line-soft);
     }
     .scriptItem.failed {
-      background:#ffecea;
+      background:var(--danger-soft);
       border-color:var(--line-soft);
     }
     .scriptItem.cancelled {
-      background:#f5f2ea;
+      background:var(--soft);
       border-color:var(--line-soft);
     }
     .scriptItem.used {
@@ -3488,7 +3457,6 @@ HTML = r"""<!doctype html>
     .scriptItem input {
       width:auto;
       margin:0;
-      accent-color:var(--ink);
     }
     .scriptItemMain {
       min-width:0;
@@ -3525,22 +3493,17 @@ HTML = r"""<!doctype html>
       font-weight:750;
       white-space:nowrap;
     }
-    .scriptStatus.done { color:var(--green); background:#e9f7e7; }
-    .scriptStatus.todo { color:var(--amber); background:#fff3c7; }
-    .scriptStatus.running { color:var(--ink); background:var(--blue); }
-    .scriptStatus.retrying { color:var(--ink); background:var(--blue); }
-    .scriptStatus.failed { color:var(--red); background:#ffe2df; }
-    .scriptStatus.cancelled { color:var(--muted); background:#efede5; }
-    .scriptStatus.json_missing { color:var(--red); background:#ffe2df; }
-    .scriptStatus.contract_mismatch { color:var(--red); background:#ffe2df; }
-    .scriptStatus.markdown_invalid { color:var(--red); background:#ffe2df; }
-    .scriptStatus.waiting { color:var(--muted); background:#efede5; }
+    .scriptStatus.done, .scriptStatus.completed { color:var(--green); background:var(--positive-soft); }
+    .scriptStatus.todo { color:var(--amber); background:var(--warning-soft); }
+    .scriptStatus.running, .scriptStatus.retrying { color:var(--blue); background:var(--accent-soft); }
+    .scriptStatus.failed, .scriptStatus.json_missing, .scriptStatus.contract_mismatch, .scriptStatus.markdown_invalid { color:var(--red); background:var(--danger-soft); }
+    .scriptStatus.cancelled, .scriptStatus.waiting { color:var(--muted); background:var(--soft); }
     .selectedScriptInfo {
       flex:0 0 auto;
       border:1px solid var(--line);
-      border-radius:0;
+      border-radius:10px;
       padding:8px 10px;
-      background:#fbffe8;
+      background:var(--soft);
       display:grid;
       gap:3px;
       min-height:58px;
@@ -3559,39 +3522,21 @@ HTML = r"""<!doctype html>
       text-overflow:ellipsis;
       white-space:nowrap;
     }
-    .row2 { display:grid; grid-template-columns:1fr 110px; gap:8px; }
-    .configBody .row2 { grid-template-columns:1fr; }
     .actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
     button {
       border:1px solid var(--line);
-      background:#fff;
+      background:var(--surface-raised);
       color:var(--ink);
-      border-radius:0;
+      border-radius:9px;
       padding:8px 12px;
-      font-weight:820;
+      font-weight:700;
       cursor:pointer;
       font-size:12px;
       line-height:1.2;
       white-space:nowrap;
-      box-shadow:3px 3px 0 rgba(16,16,16,.13);
-      transition:transform .12s ease, background .15s ease, box-shadow .15s ease;
+      transition:background .15s ease;
     }
-    button:hover { background:var(--blue); box-shadow:4px 4px 0 rgba(16,16,16,.2); }
-    button:active { transform:translate(2px,2px); box-shadow:1px 1px 0 rgba(16,16,16,.2); }
-    button.primary { background:var(--ink); color:#fff; border-color:var(--line); box-shadow:4px 4px 0 var(--blue); }
-    button.primary:hover { background:#000; }
-    button.blue { color:var(--ink); border-color:var(--line); background:#fff; }
-    button.danger { background:#fff; color:var(--red); border-color:var(--line); }
     button:disabled { opacity:.55; cursor:not-allowed; }
-    .kv {
-      display:block;
-      padding:5px 0;
-      border-bottom:1px solid var(--line-soft);
-      font-size:11px;
-    }
-    .kv:last-child { border-bottom:0; }
-    .k { color:var(--muted); }
-    .v { color:var(--ink); overflow-wrap:anywhere; }
     .checks {
       display:grid;
       grid-template-columns:1fr;
@@ -3602,10 +3547,10 @@ HTML = r"""<!doctype html>
     }
     .check {
       border:1px solid var(--line);
-      border-radius:0;
+      border-radius:8px;
       padding:8px 9px;
       font-size:11px;
-      background:#fff;
+      background:var(--field);
       box-shadow:none;
       display:grid;
       grid-template-columns:auto minmax(0, 1fr);
@@ -3618,14 +3563,14 @@ HTML = r"""<!doctype html>
       justify-content:center;
       margin-right:0;
       padding:1px 4px;
-      border-radius:0;
+      border-radius:5px;
       font-size:10px;
       line-height:1.45;
     }
     .checkText { min-width:0; line-height:1.35; }
-    .check.ok strong { color:var(--ink); background:var(--blue); }
-    .check.warn strong { color:var(--amber); background:#fff3c7; }
-    .check.error strong { color:var(--red); background:#ffe2df; }
+    body.opc-agent .check.ok strong { color:var(--green); background:var(--positive-soft); }
+    body.opc-agent .check.warn strong { color:var(--amber); background:var(--warning-soft); }
+    body.opc-agent .check.error strong { color:var(--red); background:var(--danger-soft); }
     .check .detail {
       color:var(--muted);
       margin-top:1px;
@@ -3638,9 +3583,9 @@ HTML = r"""<!doctype html>
     .progressPanel {
       flex:0 0 auto;
       border:1px solid var(--line);
-      border-radius:0;
+      border-radius:10px;
       padding:8px 10px;
-      background:#fbffe8;
+      background:var(--surface);
       display:grid;
       gap:7px;
     }
@@ -3664,13 +3609,13 @@ HTML = r"""<!doctype html>
     .progressBar {
       height:7px;
       border-radius:999px;
-      background:#e0ded5;
+      background:var(--surface-raised);
       overflow:hidden;
     }
     .progressFill {
       height:100%;
       width:0%;
-      background:var(--ink);
+      background:var(--blue);
       border-radius:999px;
       transition:width .2s ease;
     }
@@ -3693,15 +3638,14 @@ HTML = r"""<!doctype html>
       border-radius:999px;
       padding:1px 5px;
       text-align:center;
-      background:#efede5;
+      background:var(--soft);
       color:var(--muted);
       white-space:nowrap;
     }
-    .progressTask.running strong { color:var(--ink); background:var(--blue); }
-    .progressTask.retrying strong { color:var(--ink); background:var(--blue); }
-    .progressTask.completed strong { color:var(--green); background:#e9f7e7; }
-    .progressTask.failed strong { color:var(--red); background:#ffe2df; }
-    .progressTask.cancelled strong { color:var(--muted); background:#efede5; }
+    body.opc-agent .progressTask.running strong, body.opc-agent .progressTask.retrying strong { color:var(--blue); background:var(--accent-soft); }
+    body.opc-agent .progressTask.completed strong { color:var(--green); background:var(--positive-soft); }
+    body.opc-agent .progressTask.failed strong { color:var(--red); background:var(--danger-soft); }
+    body.opc-agent .progressTask.cancelled strong { color:var(--muted); background:var(--soft); }
     .progressTask span {
       overflow:hidden;
       text-overflow:ellipsis;
@@ -3712,28 +3656,26 @@ HTML = r"""<!doctype html>
       white-space:pre-wrap;
       word-break:break-word;
       background:var(--code);
-      color:#f7f4ec;
+      color:#d7e1eb;
       border:1px solid var(--line);
       padding:12px;
-      border-radius:0;
+      border-radius:10px;
       min-height:0;
       max-height:none;
       overflow:auto;
       font-size:11px;
       line-height:1.5;
-      box-shadow:inset 0 0 0 1px rgba(255,255,255,.05);
     }
     .logPane {
-      flex:0 0 180px;
+      flex:1 0 180px;
       min-height:150px;
-      max-height:240px;
       overflow:auto;
       background:var(--code);
-      color:#e8edf2;
+      color:#d7e1eb;
       font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;
     }
-    .logPane.empty {
-      background:#fff;
+    body.opc-agent .logPane.empty {
+      background:var(--code) !important;
       color:var(--muted);
       font-family:inherit;
     }
@@ -3757,20 +3699,21 @@ HTML = r"""<!doctype html>
       display:grid;
       gap:6px;
       overflow:auto;
-      max-height:none;
+      max-height:220px;
       min-height:0;
-      flex:1 1 auto;
+      flex:0 0 auto;
     }
     .outputItem {
       border:1px solid var(--line);
-      border-radius:0;
+      border-radius:10px;
       padding:8px 9px;
       display:grid;
-      grid-template-columns:1fr auto;
+      grid-template-columns:minmax(0,1fr) auto;
       gap:8px;
       align-items:center;
       font-size:12px;
-      background:#fff;
+      background:var(--field);
+      overflow-wrap:anywhere;
     }
     .outputItem small {
       display:block;
@@ -3785,7 +3728,7 @@ HTML = r"""<!doctype html>
     .preview {
       margin-top:0;
       border:1px solid var(--line);
-      border-radius:0;
+      border-radius:10px;
       overflow:hidden;
       flex:1 1 auto;
       min-height:0;
@@ -3800,7 +3743,7 @@ HTML = r"""<!doctype html>
       align-items:center;
       justify-content:center;
       padding:22px;
-      background:rgba(16,16,16,.45);
+      background:rgba(5,8,12,.72);
       backdrop-filter:blur(10px);
       -webkit-backdrop-filter:blur(10px);
     }
@@ -3809,7 +3752,7 @@ HTML = r"""<!doctype html>
       width:min(980px, 100%);
       height:min(760px, calc(100vh - 44px));
       border:1px solid var(--line);
-      border-radius:0;
+      border-radius:15px;
       background:var(--surface);
       box-shadow:var(--shadow);
       display:flex;
@@ -3849,13 +3792,13 @@ HTML = r"""<!doctype html>
     .modalBody pre {
       height:100%;
       max-height:none;
-      background:#fff;
+      background:var(--field);
       font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;
     }
     .modalBody textarea {
       height:100%;
       resize:none;
-      background:#fff;
+      background:var(--field);
       font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;
       padding:12px;
     }
@@ -3868,53 +3811,78 @@ HTML = r"""<!doctype html>
     .muted { color:var(--muted); }
     .statusBar select { width:auto; max-width:180px; }
     .statusBar select[hidden] { display:none; }
-    @media (max-width: 980px) {
-      main { grid-template-columns:300px 1fr; }
-      section.result { grid-column:1 / -1; }
-      main { overflow:auto; height:auto; min-height:calc(100vh - 72px); }
-      html, body { overflow:auto; }
+    @media (min-width:1101px) and (min-height:801px) {
+      body { height:100dvh; overflow:hidden; display:flex; flex-direction:column; }
+      header { flex:0 0 auto; }
+      main { width:100%; min-height:0; flex:1; display:flex; flex-direction:column; }
+      .adaptLayout { min-height:0; flex:1; }
     }
-    @media (max-width: 760px) {
-      main { grid-template-columns:1fr; }
-      section.result { grid-column:auto; }
-      .scriptList { max-height:min(58vh, 560px); }
+    @media (max-width:1100px), (max-height:800px) {
+      .scriptList { max-height:min(48vh, 520px); }
     }
-    @media (max-width: 760px) {
-      header { height:auto; padding:13px; align-items:flex-start; flex-direction:column; gap:10px; }
-      .statusBar { justify-content:flex-start; }
-      main { grid-template-columns:1fr; padding:10px; }
+    @media (max-width:1100px) {
+      .adaptLayout { grid-template-columns:minmax(0,1fr); }
+    }
+    @media (max-width:760px) {
+      main { padding:10px; }
+      header { padding:13px; gap:10px; }
+      #apiBadge { margin-left:0; }
+      .configFields, .modelOptions, .productPicker, .outputItem { grid-template-columns:minmax(0,1fr); }
+      .modelOptions > button { justify-self:start; }
+      .currentProductSelect { justify-self:start; }
+      .productStats, .outputButtons { justify-content:flex-start; }
+      .outputHeaderTop { flex-wrap:wrap; }
+      .scriptItem { grid-template-columns:minmax(0,1fr); gap:5px; }
+      .scriptMeta { justify-content:flex-start; flex-wrap:wrap; padding-left:19px; }
+      .modalHead { flex-wrap:wrap; }
     }
   </style>
+  <link rel="stylesheet" href="/opc-theme.css?v=20260828-contrast1" />
+  <link rel="stylesheet" href="/script-workbench.css?v=1" />
 </head>
-<body>
+<body class="opc-agent opc-script-workbench">
   <header>
     <div>
       <h1>脚本适配智能体</h1>
-      <div class="sub">成品脚本 · 多模型适配 · 本地归档</div>
+      <p>成品脚本 · 多模型适配 · 本地归档</p>
     </div>
-    <div class="statusBar">
+    <nav class="opc-header-actions">
+      <a class="opc-home-link" href="http://localhost:8888/">返回控制台</a>
+      <a class="opc-home-link" href="http://localhost:9995/" target="_blank" rel="noreferrer">打开片段产出</a>
+    </nav>
+  </header>
+  <main>
+    <section class="statusbar statusBar" aria-label="线路与运行状态">
       <label for="contentLine">内容线路</label>
       <select id="contentLine"><option value="pure_ai">纯 AI 视频</option><option value="hybrid">AI＋实拍混剪</option></select>
       <select id="materialType" aria-label="混剪类型" hidden><option value="all">全部类型</option><option value="混剪-钩子">钩子</option><option value="混剪-CTA">CTA</option></select>
       <span id="apiBadge" class="badge">API Key</span>
       <span id="jobBadge" class="badge">空闲</span>
       <span id="configBadge" class="badge">agent_config</span>
-    </div>
-  </header>
-  <main>
-    <section>
+    </section>
+    <div class="adaptLayout">
+    <div class="adaptWorkspace">
+    <section class="panel">
       <div class="panelHead">
         <h2>模型与提示词</h2>
         <button onclick="saveSettings()">保存</button>
       </div>
       <div class="panelBody configBody">
-        <label>模型 Base URL</label>
-        <input id="modelmesh_base_url" />
-        <label>API 密钥</label>
-        <input id="modelmesh_api_key" type="password" autocomplete="off" placeholder="已配置；输入新密钥后保存" />
-        <label>AI 文本模型</label>
-        <input id="script_adaptation_text_model" />
-        <div class="row2">
+        <div class="configFields">
+          <div>
+            <label for="modelmesh_base_url">模型 Base URL</label>
+            <input id="modelmesh_base_url" />
+          </div>
+          <div>
+            <label for="modelmesh_api_key">API 密钥</label>
+            <input id="modelmesh_api_key" type="password" autocomplete="off" placeholder="已配置；输入新密钥后保存" />
+          </div>
+          <div>
+            <label for="script_adaptation_text_model">AI 文本模型</label>
+            <input id="script_adaptation_text_model" />
+          </div>
+        </div>
+        <div class="modelOptions">
           <div>
             <label>目标视频模型</label>
             <div class="radioGroup" id="script_adaptation_target_model">
@@ -3948,13 +3916,12 @@ HTML = r"""<!doctype html>
               <span>秒</span>
             </div>
           </div>
+          <button class="blue" id="promptPathBtn">提示词</button>
         </div>
-        <div style="height:12px"></div>
-        <div class="kv"><button class="blue" id="promptPathBtn">提示词</button></div>
       </div>
     </section>
 
-    <section>
+    <section class="panel libraryPanel">
       <div class="panelHead">
         <h2>脚本库</h2>
         <div class="actions">
@@ -3985,9 +3952,10 @@ HTML = r"""<!doctype html>
       </div>
     </section>
 
-    <section class="result">
+    </div>
+    <section class="panel result">
       <div class="panelHead">
-        <h2>运行</h2>
+        <h2>运行详情</h2>
         <button class="blue" onclick="refreshJob()">刷新</button>
       </div>
       <div class="panelBody resultBody">
@@ -4022,6 +3990,7 @@ HTML = r"""<!doctype html>
         </div>
       </div>
     </section>
+    </div>
   </main>
   <div id="fileModal" class="modalOverlay" role="dialog" aria-modal="true" aria-labelledby="fileModalTitle">
     <div class="modalWindow">
@@ -4932,6 +4901,10 @@ class Handler(BaseHTTPRequestHandler):
             content_line, material_type = route_from_query(parsed)
             if parsed.path == "/":
                 text_response(self, 200, HTML, "text/html; charset=utf-8")
+            elif parsed.path == "/opc-theme.css":
+                send_theme_css(self)
+            elif parsed.path == "/script-workbench.css":
+                send_script_workbench_css(self)
             elif parsed.path == "/health":
                 json_response(self, 200, {"status": "ok"})
             elif parsed.path == "/api/state":

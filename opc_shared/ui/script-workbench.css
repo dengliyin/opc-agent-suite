@@ -1,0 +1,58 @@
+/* Layout and controls shared by the standalone script workbenches. */
+.opc-script-workbench > header {
+  min-height: 76px;
+  padding: 12px 20px;
+}
+
+.opc-script-workbench > header h1 {
+  margin: 0;
+  font-size: 25px;
+  line-height: 1.2;
+  letter-spacing: -.025em;
+}
+
+.opc-script-workbench > header p {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.opc-script-workbench > main {
+  width: 100%;
+  max-width: 1800px;
+  margin-inline: auto;
+  padding-inline: 18px;
+}
+
+body.opc-script-workbench .panel {
+  overflow: hidden;
+}
+
+body.opc-script-workbench button,
+body.opc-script-workbench .opc-home-link {
+  min-height: 34px;
+}
+
+body.opc-script-workbench input::placeholder,
+body.opc-script-workbench textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+body.opc-script-workbench :is(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+@media (max-width: 700px) {
+  .opc-script-workbench > header {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding-inline: 14px;
+  }
+
+  .opc-script-workbench > main {
+    padding-inline: 12px;
+  }
+}

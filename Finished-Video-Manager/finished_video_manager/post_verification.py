@@ -24,7 +24,7 @@ class StudioScan(NamedTuple):
     error: str = ""
 
 
-def read_studio(page, since, stopped):
+def read_studio(page, since, stopped, *, counters=()):
     from playwright.sync_api import Error as PlaywrightError
 
     # Studio virtualizes the rows and rounds dates to minutes. Use its own list
@@ -86,6 +86,8 @@ def read_studio(page, since, stopped):
                 if timestamp >= since:
                     page_posts[post_id] = dict(post_id=post_id, timestamp=timestamp, caption=row.get("desc") or "",
                                                duration=float(row.get("duration") or 0) / 1000)
+                    if counters:
+                        page_posts[post_id].update({k: row.get(k) for k in counters})
             if error:
                 continue
             posts.update(page_posts)
@@ -113,7 +115,7 @@ def read_studio(page, since, stopped):
     return StudioScan("", [])
 
 
-def select_tasks(snapshot, payload):
+def select_tasks(snapshot, payload, *, scheduled=False):
     history = defaultdict(list)
     eligible = {}
     for task in snapshot["tasks"]:
@@ -121,7 +123,11 @@ def select_tasks(snapshot, payload):
             history[task["profile_id"]].append(task)
             if not task["post_id"]:
                 eligible[task["id"]] = task
-    if set(payload) == {"all_unverified", "expected_count"} and payload["all_unverified"] is True:
+    if scheduled:
+        if not eligible:
+            return {}, history
+        ids = list(eligible)
+    elif set(payload) == {"all_unverified", "expected_count"} and payload["all_unverified"] is True:
         if type(payload["expected_count"]) is not int or payload["expected_count"] != len(eligible):
             raise ValueError("待核对数量已变化，请刷新后重新确认")
         ids = list(eligible)
@@ -169,6 +175,10 @@ def verify_window(tasks, history, open_page, duration, stopped):
     return results
 
 
+class VerificationBusy(ValueError):
+    """A scheduled check may retry when the shared browser is available."""
+
+
 class Verification:
     """One cancellable read-only Studio traversal, grouped by BitBrowser window."""
 
@@ -191,7 +201,7 @@ class Verification:
                     self.progress["stopping"] = True
                 return self.progress.copy()
             if self.progress["running"]:
-                raise ValueError("已有核对任务正在执行")
+                raise VerificationBusy("已有核对任务正在执行")
             if action == "confirm":
                 if type(payload.get("task_id")) is not int or not isinstance(payload.get("post_id"), str):
                     raise ValueError("请选择待确认的作品")
@@ -202,23 +212,27 @@ class Verification:
             counts = snapshot["counts"]
             if (publish_lock.locked() or counts.get("running") or snapshot["scheduled_at"]
                     or (counts.get("pending") and not snapshot["paused"])):
-                raise ValueError("发布队列正在执行或已预约，请在空闲或暂停时核对")
-            groups, history = select_tasks(snapshot, payload)
+                raise VerificationBusy("发布队列正在执行或已预约，请在空闲或暂停时核对")
+            groups, history = select_tasks(snapshot, payload, scheduled=action == "scheduled")
+            if not groups:
+                return dict(total=0, done=0, message="没有需要核对的 TikTok 视频")
             if not browser_lock.acquire(blocking=False):
-                raise ValueError("浏览器正在处理其他任务，请稍后再试")
+                raise VerificationBusy("浏览器正在处理其他任务，请稍后再试")
             self.stop.clear()
             self.progress = dict(running=True, stopping=False, total=sum(map(len, groups.values())),
                                  done=0, matched=0, not_found=0, ambiguous=0, errors=0,
                                  profile_name="", message="")
-            try:
-                threading.Thread(target=self._run, daemon=True, args=(
-                    groups, history, queue, browser_lock, publish_lock, open_page, duration,
-                )).start()
-            except Exception:
-                browser_lock.release()
-                self.progress = {"running": False}
-                raise
-            return self.progress.copy()
+            args = groups, history, queue, browser_lock, publish_lock, open_page, duration
+            if action != "scheduled":
+                try:
+                    threading.Thread(target=self._run, daemon=True, args=args).start()
+                except Exception:
+                    browser_lock.release()
+                    self.progress = {"running": False}
+                    raise
+                return self.progress.copy()
+        # The daily worker needs its own final result, even if a manual check starts immediately after.
+        return self._run(*args)
 
     def _run(self, groups, history, queue, browser_lock, publish_lock, open_page, duration):
         def stopped():
@@ -227,10 +241,14 @@ class Verification:
             return self.stop.is_set()
 
         message = "核对完成"
+        windows = []
         try:
             for profile_id, tasks in groups.items():
                 if stopped():
                     break
+                window = dict(profile_name=tasks[0]["profile_name"], total=len(tasks),
+                              done=0, matched=0, not_found=0, ambiguous=0, errors=0)
+                windows.append(window)
                 with self.lock:
                     self.progress["profile_name"] = tasks[0]["profile_name"]
                 try:
@@ -248,9 +266,12 @@ class Verification:
                         result = failure(str(exc))
                         queue.save_verification(task["id"], result)
                     status = result["verification_status"]
+                    key = "errors" if status == "error" else status
+                    window["done"] += 1
+                    window[key] += 1
                     with self.lock:
                         self.progress["done"] += 1
-                        self.progress["errors" if status == "error" else status] += 1
+                        self.progress[key] += 1
             if self.progress["errors"]:
                 message = "有任务核对失败，请查看作品 ID 栏的提示"
         except Exception:
@@ -261,3 +282,5 @@ class Verification:
                 browser_lock.release()
                 self.progress.update(running=False, stopping=False, profile_name="",
                                      message="已停止核对" if self.stop.is_set() else message)
+                summary = dict(self.progress, windows=windows)
+        return summary

@@ -24,10 +24,11 @@ from typing import Any
 from opc_shared.ui_theme import send_theme_css
 from opc_shared.vault_snapshot import cached_or_empty, load_snapshot, refresh_snapshot
 
-from . import comment_execution, comments, post_verification
+from . import comment_execution, comments, post_verification, video_stats
 from .photo_library import photo_file_revision, safe_photo_path, scan_photo_groups, trash_photo_groups, trash_single_photo
 from .photo_page import PHOTO_PAGE_HTML
 from .publish_queue import REEL_PLATFORMS, PublishQueue, require_tiktok_platform, require_video_platform
+from .verification_schedule import VerificationSchedule
 
 
 HOST = "127.0.0.1"
@@ -903,6 +904,11 @@ def verification_page(profile_id):
                 close_bitbrowser_profile({"profile_id": profile_id})
             except (OSError, RuntimeError, ValueError):
                 print("作品核对完成，但未能关闭本次启动的比特浏览器窗口", file=sys.stderr, flush=True)
+
+
+def request_verification(action, payload):
+    return VERIFICATION.request(action, payload, get_publish_queue(), COMMENT_LOCK, PUBLISH_LOCK,
+                                verification_page, verification_duration)
 
 
 def verification_duration(value):
@@ -4038,7 +4044,7 @@ HTML = r"""<!doctype html>
         return;
       }
       host.className = 'selectionBar';
-      host.innerHTML = `<span>已选 ${selected.length} 个。加入队列会按卡片编号执行。批量删除会移除本地视频文件，影响所有平台。</span><button onclick="clearQueueSelection()">清空选择</button>`;
+      host.innerHTML = `<span>已选 ${selected.length} 个。按卡片编号入队，可在队列中选择执行顺序。批量删除会移除本地视频文件，影响所有平台。</span><button onclick="clearQueueSelection()">清空选择</button>`;
     }
 
     function renderLibrary() {
@@ -4214,7 +4220,7 @@ HTML = r"""<!doctype html>
         const validationText = invalid.length
           ? `${invalid.length} 个视频已发布、已在队列，或国家${attachProduct ? '、商品映射' : ''}不匹配`
           : `可以加入队列（${attachProduct ? '挂载商品链接' : '不挂商品链接'}）`;
-        host.innerHTML = `<strong>批量任务</strong>：${batchVideos.length} 个视频<br><strong>窗口</strong>：${escapeHtml(profile.name)}<br><strong>校验</strong>：${validationText}<br><strong>间隔</strong>：每个任务完成后 10 秒`;
+        host.innerHTML = `<strong>批量任务</strong>：${batchVideos.length} 个视频<br><strong>窗口</strong>：${escapeHtml(profile.name)}<br><strong>校验</strong>：${validationText}<br><strong>执行</strong>：在队列中选择顺序或随机执行`;
         return;
       }
       if (!video || !profileId) {
@@ -4387,7 +4393,7 @@ HTML = r"""<!doctype html>
       const destination = tiktok
         ? `TikTok 账号：${profile.name}\n商品链接：${attachProduct ? '挂载' : '不挂载'}`
         : `${name} Reel\n比特浏览器窗口：${profileLabel(profile)}\n${publishPlatform === 'instagram' ? '不同步到 Facebook' : '可见性：公开'}`;
-      if (!window.confirm(`按当前顺序加入队列？\n${tasks.length} 个视频 → ${destination}\n标题与标签：${selectedCaption ? '本批共用所选文案\n' + selectedCaption.text : '按各视频产品/国家随机分配'}\n任务间隔：10 秒\n\n加入后处于待执行状态，不会立即发布。`)) return;
+      if (!window.confirm(`按当前顺序加入队列？\n${tasks.length} 个视频 → ${destination}\n标题与标签：${selectedCaption ? '本批共用所选文案\n' + selectedCaption.text : '按各视频产品/国家随机分配'}\n\n加入后不会立即发布，可在队列中选择顺序或随机执行。`)) return;
       setPublishStatus(`正在加入 ${tasks.length} 个队列任务...`, '');
       const controller = new AbortController();
       const timeout = window.setTimeout(() => controller.abort(), 45000);
@@ -5050,8 +5056,16 @@ QUEUE_HTML = r"""<!doctype html>
     .verifyCheck input { min-height:0; vertical-align:middle; margin:0 5px 0 0; }
     .postId { color:var(--blue); white-space:nowrap; font-variant-numeric:tabular-nums; }
     .verificationNote { max-width:240px; min-width:100px; overflow-wrap:anywhere; }
-    #candidateDialog { width:min(620px,95vw); color:var(--ink); background:var(--surface); border:1px solid var(--line); overflow-wrap:anywhere; }
-    #candidateDialog::backdrop { background:#0008; }
+    #dailyVerification:not([hidden]) { margin-left:auto; display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+    #dailyVerification button { color:var(--blue); }
+    dialog { width:min(620px,95vw); color:var(--ink); background:var(--surface); border:1px solid var(--line); overflow-wrap:anywhere; }
+    dialog::backdrop { background:#0008; }
+    #verifyTimeDialog { width:min(410px,95vw); }
+    #verifyTimeDialog label { display:flex; align-items:center; justify-content:space-between; }
+    #verifyTimeDialog .toolbarActions { margin-top:16px; justify-content:flex-end; }
+    #verifyRuns { max-height:60vh; overflow:auto; }
+    #verifyRuns article { padding:12px 0; line-height:1.8; border-bottom:1px solid var(--line); }
+    #verifyRuns summary { color:var(--blue); cursor:pointer; }
     #candidateList > div { padding:12px 0; border-top:1px solid var(--line); }
     #candidateList button { float:right; }
     .tableWrap { overflow:auto; }
@@ -5079,7 +5093,7 @@ QUEUE_HTML = r"""<!doctype html>
 </head>
 <body>
   <header>
-    <div><h1>发布队列</h1><div class="sub">全局串行执行 · 任务完成后间隔 10 秒</div></div>
+    <div><h1>发布队列</h1><div class="sub" id="queueOrderHint">全局串行执行 · 每次执行一条任务</div></div>
     <!-- APP_HEADER_ACTIONS -->
   </header>
   <main>
@@ -5096,6 +5110,10 @@ QUEUE_HTML = r"""<!doctype html>
       <div class="toolbar">
         <div id="queueStatus" class="statusText">正在读取队列...</div>
         <div class="toolbarActions">
+          <select id="executionOrder" aria-label="执行顺序" onchange="render()" disabled>
+            <option value="sequential">顺序执行（10 秒）</option>
+            <option value="random">随机执行（10～30 秒）</option>
+          </select>
           <input id="scheduleTime" type="datetime-local" aria-label="预约执行时间" />
           <select id="scheduleMode" aria-label="预约执行方式"><option value="visible">可视执行</option><option value="headless">后台执行</option></select>
           <button id="scheduleButton" onclick="scheduleQueue()">预约执行</button>
@@ -5131,6 +5149,11 @@ QUEUE_HTML = r"""<!doctype html>
           <span class="statusText">仅核对 TikTok 视频，不会重新发布。</span>
         </div>
         <span id="verificationError" class="error" role="alert"></span>
+        <div id="dailyVerification" hidden>
+          <span id="verifyTimeLabel">正在读取自动核对时间…</span>
+          <button id="editVerifyTime" aria-haspopup="dialog" onclick="loadVerifyTime(true)">修改</button>
+          <button aria-haspopup="dialog" onclick="showVerifyLogs()">执行日志 →</button>
+        </div>
       </div>
       <div id="verificationProgress" hidden>
         <span id="verificationSummary" role="status"></span>
@@ -5155,6 +5178,25 @@ QUEUE_HTML = r"""<!doctype html>
     <div class="toolbar"><strong id="candidateHeading">人工确认 TikTok 作品</strong><form method="dialog"><button>关闭</button></form></div>
     <p id="candidateTask"></p>
     <div id="candidateList"></div>
+  </dialog>
+  <dialog id="verifyTimeDialog" aria-labelledby="verifyTimeHeading">
+    <form onsubmit="event.preventDefault(); saveVerifyTime()">
+      <h2 id="verifyTimeHeading">每日自动核对作品</h2>
+      <label>核对时间（北京时间）<input id="verifyTime" type="time" required></label>
+      <p>逐个窗口核对所有已发布但没有作品 ID 的 TikTok 视频，不受列表筛选影响，不会重新发布。</p>
+      <p class="statusText" id="verifyNextRun"></p>
+      <div class="error" id="verifyTimeError" role="alert"></div>
+      <div class="toolbarActions">
+        <button type="button" onclick="this.closest('dialog').close()">取消</button>
+        <button class="primary" id="saveVerifyTimeButton">保存时间</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="verifyLogsDialog" aria-labelledby="verifyLogsHeading">
+    <div class="toolbar"><strong id="verifyLogsHeading">自动核对执行日志（北京时间）</strong>
+      <form method="dialog"><button type="button" onclick="showVerifyLogs()">刷新</button> <button>关闭</button></form>
+    </div>
+    <div id="verifyRuns" role="status"></div>
   </dialog>
   <script>
     let queue = null;
@@ -5181,6 +5223,17 @@ QUEUE_HTML = r"""<!doctype html>
       const pending = Number(counts.pending || 0);
       const scheduledAt = Number(queue.scheduled_at || 0);
       const executionLabel = queue.execution_mode === 'headless' ? '后台执行' : '可视执行';
+      const order = document.getElementById('executionOrder');
+      order.disabled = Boolean(running || scheduledAt || (!queue.paused && pending));
+      if (!order.dataset.initialized || order.disabled) {
+        order.value = queue.execution_order === 'random' ? 'random' : 'sequential';
+        order.dataset.initialized = '1';
+      }
+      const isRandom = order.value === 'random';
+      const orderLabel = isRandom ? '随机执行' : '顺序执行';
+      document.getElementById('queueOrderHint').textContent = isRandom
+        ? '全局串行 · 每次从全部等待任务中随机抽一条，完成后随机等待 10～30 秒'
+        : '全局串行 · 按队列顺序执行，完成后等待 10 秒';
       const workerState = scheduledAt && queue.paused && pending ? '已预约' : (running || (!queue.paused && pending) ? executionLabel : (queue.paused && pending ? '待执行' : (queue.paused ? '已暂停' : '空闲')));
       document.getElementById('workerState').textContent = workerState;
       document.getElementById('queueBadge').textContent = `发布队列 ${pending + running}`;
@@ -5201,11 +5254,11 @@ QUEUE_HTML = r"""<!doctype html>
         scheduleMode.dataset.initialized = '1';
       }
       renderTaskList();
-      if (running) setStatus(`正在以${executionLabel}方式发布。`);
-      else if (scheduledAt && queue.paused && pending) setStatus(`已预约 ${formatDateTime(scheduledAt)} 以${executionLabel}方式执行 ${pending} 个等待任务。`);
+      if (running) setStatus(`${executionLabel} · ${orderLabel} · 正在发布。`);
+      else if (scheduledAt && queue.paused && pending) setStatus(`已预约 ${formatDateTime(scheduledAt)} · ${executionLabel} · ${orderLabel} · ${pending} 个等待任务。`);
       else if (queue.paused && pending) setStatus(`${pending} 个任务待执行，请选择“可视执行”或“后台执行”。`);
       else if (queue.paused) setStatus('队列已暂停，当前没有待执行任务。');
-      else if (pending) setStatus(`队列正在以${executionLabel}方式按顺序串行执行。`);
+      else if (pending) setStatus(`${executionLabel} · ${orderLabel} · 等待下一条。`);
       else setStatus('当前没有待执行任务。');
       updateCountdown();
     }
@@ -5369,11 +5422,69 @@ QUEUE_HTML = r"""<!doctype html>
       }
     }
     function needsVerification(task) { return isPublishedVideo(task) && !task.post_id; }
+    async function verifySettings(path, payload) {
+      const res = await fetch('/api/queue/verify/' + path, payload
+        ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)}
+        : {cache:'no-store'});
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || '请求失败');
+      return data;
+    }
+    function displayVerifyTime(data) {
+      document.getElementById('verifyTimeLabel').textContent = `每日 ${data.time} 自动核对（北京时间）`;
+      document.getElementById('verifyTime').value = data.time;
+      document.getElementById('verifyNextRun').textContent = `下次计划：${data.next_run}。` +
+        (data.ran_today ? '今天已运行，新时间从明天起生效。' : '每天只运行一次，已过的时间从明天起生效。');
+    }
+    async function loadVerifyTime(edit = false) {
+      const button = document.getElementById('editVerifyTime');
+      button.disabled = true;
+      try {
+        displayVerifyTime(await verifySettings('schedule'));
+        if (edit) {
+          document.getElementById('verifyTimeError').textContent = '';
+          document.getElementById('verifyTimeDialog').showModal();
+        }
+      } catch (err) {
+        document.getElementById('verifyTimeLabel').textContent = '自动核对时间读取失败，点击修改重试';
+      } finally { button.disabled = false; }
+    }
+    async function saveVerifyTime() {
+      const button = document.getElementById('saveVerifyTimeButton');
+      button.disabled = true;
+      try {
+        displayVerifyTime(await verifySettings('schedule', {time:document.getElementById('verifyTime').value}));
+        document.getElementById('verifyTimeDialog').close();
+      } catch (err) {
+        document.getElementById('verifyTimeError').textContent = err.message;
+      } finally { button.disabled = false; }
+    }
+    async function showVerifyLogs() {
+      const dialog = document.getElementById('verifyLogsDialog');
+      const host = document.getElementById('verifyRuns');
+      host.textContent = '正在读取…';
+      if (!dialog.open) dialog.showModal();
+      const labels = {waiting:'等待中', running:'核对中', finished:'已完成', interrupted:'已中断', error:'出错'};
+      const counts = r => escapeHtml(`核对 ${r.done || 0}/${r.total || 0} · 匹配 ${r.matched || 0} · 未找到 ${r.not_found || 0} · 待确认 ${r.ambiguous || 0} · 出错 ${r.errors || 0}`);
+      try {
+        const {runs} = await verifySettings('logs');
+        host.innerHTML = runs.map(r => {
+          const windows = r.windows || [];
+          const details = windows.map(w => `<div>${escapeHtml(w.profile_name)}<br>${counts(w)}</div>`).join('');
+          return `<article><strong>${escapeHtml(r.started_at || r.day)} · ${escapeHtml(labels[r.status] || r.status)}</strong>
+            ${r.finished_at ? ' · 结束 ' + escapeHtml(r.finished_at) : ''}
+            <div>${r.status === 'running' ? '请在发布队列查看实时进度' : r.total == null ? '' : counts(r)}</div>
+            <div class="statusText">${escapeHtml(r.message)}</div>
+            ${details ? '<details><summary>窗口明细（' + windows.length + '）</summary>' + details + '</details>' : ''}</article>`;
+        }).join('') || '暂无自动核对记录。';
+      } catch (err) { host.textContent = '日志读取失败：' + err.message; }
+    }
     function verificationLocked() { return deletingRecords || verificationBusy || queue?.verification?.running; }
     function renderVerification(tasks) {
       const visible = activeStatus === 'published' && ['', 'tiktok'].includes(document.getElementById('queuePlatform').value);
       document.getElementById('taskResultHeading').textContent = visible ? '作品 ID' : '错误';
       document.getElementById('verificationTools').hidden = !visible;
+      document.getElementById('dailyVerification').hidden = activeStatus !== 'published';
       const progress = queue?.verification || {};
       document.getElementById('verificationProgress').hidden = !progress.running && !(visible && progress.total);
       document.getElementById('verificationSummary').textContent = [
@@ -5501,7 +5612,9 @@ QUEUE_HTML = r"""<!doctype html>
       await controlQueue('schedule', document.getElementById('scheduleMode').value, scheduledAt);
     }
     async function controlQueue(action, executionMode='', scheduledAt=0) {
-      await post('/api/queue/control',{action, execution_mode:executionMode, scheduled_at:scheduledAt});
+      const payload = {action, execution_mode:executionMode, scheduled_at:scheduledAt};
+      if (action === 'resume' || action === 'schedule') payload.execution_order = document.getElementById('executionOrder').value;
+      await post('/api/queue/control',payload);
     }
     async function clearPending() {
       if (!confirm('确认取消全部平台的等待中任务？当前筛选不影响此操作，正在发布的任务不受影响。')) return;
@@ -5540,6 +5653,7 @@ QUEUE_HTML = r"""<!doctype html>
     function setStatus(text, error=false) { const el=document.getElementById('queueStatus'); el.textContent=text; el.style.color=error?'var(--red)':'var(--muted)'; }
     function escapeHtml(value) { return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
     loadQueue().catch(err => setStatus(err.message,true));
+    loadVerifyTime();
     setInterval(() => { updateCountdown(); loadQueue().catch(() => {}); }, 2000);
   </script>
 </body>
@@ -5592,6 +5706,17 @@ class Handler(BaseHTTPRequestHandler):
                 json_response(self, 200, daily_kpis_payload(query.get("date", [""])[0]))
             elif parsed.path == "/api/queue":
                 json_response(self, 200, {**get_publish_queue().payload(), "verification": VERIFICATION.status()})
+            elif parsed.path == "/api/queue/verify/schedule":
+                json_response(self, 200, self.server.verification_schedule.settings())
+            elif parsed.path == "/api/queue/verify/logs":
+                json_response(self, 200, self.server.verification_schedule.logs())
+            elif parsed.path == "/api/video-stats/history":
+                query = urllib.parse.parse_qs(parsed.query)
+                json_response(self, 200, video_stats.history(DATA_ROOT / "video_stats.sqlite3",
+                                                            query.get("profile_id", [""])[0],
+                                                            query.get("post_id", [""])[0]))
+            elif parsed.path == "/api/video-stats":
+                json_response(self, 200, video_stats.report(DATA_ROOT / "video_stats.sqlite3", get_publish_queue().payload()))
             elif parsed.path == "/api/comments":
                 payload = comments.history(DATA_ROOT / "comments.sqlite3")
                 payload["batch"] = COMMENT_BATCH.status
@@ -5622,17 +5747,37 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API.
         parsed = urllib.parse.urlparse(self.path)
         try:
-            if parsed.path in ("/api/queue/verify", "/api/queue/verify/stop", "/api/queue/verify/confirm"):
+            if parsed.path in ("/api/queue/verify", "/api/queue/verify/stop", "/api/queue/verify/confirm",
+                                "/api/queue/verify/schedule"):
                 origin = self.headers.get("Origin")
                 if self.headers.get_content_type() != "application/json" or (
                     origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host")
                 ):
                     raise ValueError("请从发布队列页面操作")
-                progress = VERIFICATION.request(
-                    parsed.path.rsplit("/", 1)[-1], read_json_body(self), get_publish_queue(),
-                    COMMENT_LOCK, PUBLISH_LOCK, verification_page, verification_duration,
-                )
+                payload = read_json_body(self)
+                if parsed.path == "/api/queue/verify/schedule":
+                    if not isinstance(payload, dict) or set(payload) != {"time"}:
+                        raise ValueError("请填写每日核对时间")
+                    json_response(self, 200, self.server.verification_schedule.settings(update=payload))
+                    return
+                progress = request_verification(parsed.path.rsplit("/", 1)[-1], payload)
                 json_response(self, 200, {"ok": True, "verification": progress})
+            elif parsed.path == "/api/video-stats/sync":
+                if self.headers.get_content_type() != "application/json" or self.headers.get("Origin"):
+                    raise ValueError("请从控制台视频数据页操作")
+                profile_id = read_json_body(self).get("profile_id")
+                if not COMMENT_LOCK.acquire(blocking=False):
+                    raise ValueError("浏览器正在处理其他任务，请稍后重试")
+                try:
+                    result = video_stats.sync(DATA_ROOT / "video_stats.sqlite3", get_publish_queue().payload(),
+                                              profile_id, verification_page, PUBLISH_LOCK.locked)
+                except ValueError:
+                    raise
+                except Exception:
+                    raise ValueError("采集失败，请检查比特浏览器窗口、Studio 登录状态和网络") from None
+                finally:
+                    COMMENT_LOCK.release()
+                json_response(self, 200, result)
             elif parsed.path == "/api/comments/sync":
                 if self.headers.get_content_type() != "application/json":
                     raise ValueError("需要 JSON 请求")
@@ -5695,6 +5840,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("请先停止作品核对，再启动或预约发布")
                     result = get_publish_queue().control(
                         action, str(payload.get("execution_mode", "")), float(payload.get("scheduled_at", 0) or 0),
+                        execution_order=payload.get("execution_order", "sequential"),
                     )
                 json_response(self, 200, {**result, "verification": VERIFICATION.status()})
             elif parsed.path == "/api/queue/task":
@@ -5791,8 +5937,14 @@ def main(argv: list[str] | None = None) -> None:
         profile_closer=close_bitbrowser_profile,
         video_path_resolver=resolve_finished_video_path,
     )
+    server.verification_schedule = VerificationSchedule(DATA_ROOT / "verification_schedule.sqlite3")
     PUBLISH_QUEUE.start()
     monitor_stop_event = threading.Event()
+    threading.Thread(
+        target=server.verification_schedule.run,
+        args=(monitor_stop_event, lambda: request_verification("scheduled", {})),
+        name="daily-verification", daemon=True,
+    ).start()
     storage_lost_event = threading.Event()
     monitor_thread = threading.Thread(
         target=monitor_finished_storage,
