@@ -37,6 +37,13 @@ class StudioTest(browser_fixture.OfflineChromiumTestCase):
                     {"has_more": False, "item_list": [row, row, dict(row, item_type=2, item_id="123")]})
         self.assertEqual(verify.read_studio(self.page, 1797916500, lambda: False), verify.StudioScan("shop", [POST]))
 
+    def test_stop_when_every_requested_video_is_present(self):
+        row = dict(item_type=1, item_id=POST["post_id"], post_time=POST["timestamp"])
+        self.studio([row], {"is_limited": True})
+        scan = verify.read_studio(self.page, 1, lambda: False, target_ids={POST["post_id"]})
+        self.assertFalse(scan.error)
+        self.assertEqual(len(scan.posts), 1)
+
     def test_failed_next_page_only_blocks_uncovered_tasks(self):
         older = dict(TASK, id=2, started_at="2026-12-22 12:17:16 +0800", completed_at="2026-12-22 12:18:03 +0800")
         row = dict(item_type=1, item_id=POST["post_id"], post_time=POST["timestamp"], desc=POST["caption"])
@@ -131,18 +138,23 @@ class VerificationTest(unittest.TestCase):
     @patch("finished_video_manager.web.close_bitbrowser_profile")
     @patch("playwright.sync_api.sync_playwright")
     def test_only_close_owned_page_and_untouched_new_window(self, runtime, close, connect, ports, visible):
-        for existing, extra in [(True, False), (False, True), (False, False)]:
-            with self.subTest(existing=existing, extra=extra):
+        for existing, extra, lingering in [(True, False, False), (False, True, False),
+                                           (False, False, True), (False, False, False)]:
+            with self.subTest(existing=existing, extra=extra, lingering=lingering):
                 ports.return_value = {"success": True, "data": {"a": 1234} if existing else {}}
                 context = Mock(pages=[Mock()])
                 connect.return_value.contexts = [context]
                 context.new_page.return_value.is_closed.return_value = False
                 with web.verification_page("a") as page:
+                    context.pages.append(page)
+                    if not lingering:
+                        page.close.side_effect = lambda: context.pages.remove(page)
+                    close.side_effect = lambda task: self.assertNotIn(page, context.pages)
                     if extra:
                         context.pages.append(Mock())
                 page.close.assert_called_once_with()
                 context.pages[0].close.assert_not_called()
-                self.assertEqual(close.called, not existing and not extra)
+                self.assertEqual(close.called, not existing and not extra and not lingering)
                 close.reset_mock()
 
     def test_stop_does_not_save_partial_scan_or_open_next_window(self):

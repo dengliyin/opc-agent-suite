@@ -16,8 +16,8 @@ CONSOLE = "http://127.0.0.1:8888"
 BEIJING = ZoneInfo("Asia/Shanghai")
 
 
-def request(path, profile_id=None):
-    data = json.dumps({"profile_id": profile_id}).encode() if profile_id else None
+def request(path, profile_id=None, scheduled=False):
+    data = json.dumps({"profile_id": profile_id, "scheduled": scheduled}).encode() if profile_id else None
     req = Request(CONSOLE + "/api/" + path, data,
                   {"Content-Type": "application/json", "Origin": CONSOLE})
     with urlopen(req, timeout=500 if data else 30) as response:
@@ -34,9 +34,11 @@ def snapshot(rows):
 
 def daily_report(rows):
     day = datetime.now(BEIJING).date().isoformat()
+    rows = [r for r in rows if r.get("due", True) or (r.get("collected_at") or "")[:10] == day]
     targets = {(r["profile_id"], r["post_id"]): r for r in rows if r["post_id"]}
     if not targets:
-        raise ValueError("暂无已匹配作品 ID 的视频")
+        print("今天没有到期或已更新的作品")
+        return
     today = {k: r for k, r in targets.items() if (r.get("collected_at") or "")[:10] == day}
     accounts = {p for p, _ in targets}
     incomplete = {p for p, _ in targets.keys() - today.keys()}
@@ -54,6 +56,9 @@ def daily_report(rows):
         value = format(n, "+,") if n else "0" if comparable else "—"
         print(f"{label}    {value}")
     print(f"共 {len(comparable):,} 条可与昨天对比，按两天最后一次采集的差值计算。")
+    spans = [r for r in today.values() if (r.get("span_days") or 0) > 1]
+    if spans:
+        print(f"跨日回补 {len(spans)} 条，播放变化 {sum(r['span_play'] for r in spans):+,}，不计入当日增量")
     print(CONSOLE + "/video-stats")
 
 
@@ -86,7 +91,14 @@ def scheduled(config):
 
 def collect(seq=None, run=None, save=lambda: None):
     print(f"[{datetime.now(BEIJING):%Y-%m-%d %H:%M:%S}] 开始采集 TikTok 视频数据", flush=True)
-    before = snapshot(request("video-stats")["videos"])
+    initial = request("video-stats")["videos"]
+    if run is not None:
+        initial = [r for r in initial if r.get("due", True) and r["post_id"]]
+        run["tiered"] = True
+        if not initial:
+            print("今天没有到期作品")
+            return 0
+    before = snapshot(initial)
     profiles = {p["id"]: p["seq"] for p in request("comments/profiles")["profiles"]}
     targets = sorted((p for p in before if seq is None or profiles.get(p) == seq),
                      key=lambda p: profiles.get(p, 0))
@@ -114,7 +126,7 @@ def collect(seq=None, run=None, save=lambda: None):
                 continue
             print(f"{label} {i}/{len(pending)} 窗口 #{profiles[p]}", flush=True)
             try:
-                result = request("video-stats/sync", p)
+                result = request("video-stats/sync", p, run is not None)
                 print(f'更新 {result["updated"]}/{result["total"]} {result["warning"]}', flush=True)
                 window.update(updated=result["updated"], error=result["warning"])
                 if result["updated"] < result["total"]:
@@ -148,8 +160,15 @@ def collect(seq=None, run=None, save=lambda: None):
     selected = [r for r in rows if r["profile_id"] in targets and r["post_id"] in before[r["profile_id"]]]
     if run is not None:
         keys = ("play_delta", "like_delta", "comment_delta")
-        comparable = [r for r in selected if r.get("collected_at") != before[r["profile_id"]][r["post_id"]]
+        active = {(r["profile_id"], r["post_id"]) for r in initial if r.get("collect_tier", "L1") == "L1"}
+        changed = [r for r in selected if r.get("collected_at") and
+                   r["collected_at"] != before[r["profile_id"]][r["post_id"]]]
+        comparable = [r for r in changed if (r["profile_id"], r["post_id"]) in active
                       and all(r.get(k) is not None for k in keys)]
+        inspections = [r for r in changed if (r["profile_id"], r["post_id"]) not in active
+                       and r.get("span_play") is not None]
+        run.update(inspected=len(inspections), inspection_play=sum(r["span_play"] for r in inspections),
+                   baseline=len(changed)-len(comparable)-len(inspections))
         run["comparable"] = len(comparable)
         run.update({k: sum(r[k] for r in comparable) for k in keys})
     if selected:

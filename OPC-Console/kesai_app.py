@@ -661,6 +661,8 @@ def collection_schedule(kind, update=None) -> dict:
     path = ENV_FILE.parent / f"{kind}-schedule.json"
     now = datetime.now(timezone(timedelta(hours=8)))
     today = now.date()
+    if kind == "message" and update is None and not path.exists():
+        update = {"time": "06:30"}
     if update is not None:
         value = update.get("time") if isinstance(update, dict) else None
         if not isinstance(value, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
@@ -721,7 +723,7 @@ const dashboardAgentIds=['analyze','script','adapt','unified_script','assemble',
 let services=[];
 function esc(value){return String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function cardHtml(service){return `<article class="card"><div class="top"><span class="port">AGENT · ${esc(new URL(service.url).port)}</span><span class="status ${service.running?'on':''}">${service.running?'运行中':'未启动'}</span></div><h2>${esc(service.label)}</h2><div class="description">${esc(service.description)}</div><div class="actions"><a class="button" href="${esc(service.url)}" target="_blank" rel="noreferrer">打开</a></div></article>`}
-function render(){const dashboardServices=dashboardAgentIds.map(id=>services.find(item=>item.id===id)).filter(Boolean);agentsHost.innerHTML=dashboardServices.map(cardHtml).join('')+'<article class="card"><div class="top"><span class="port">TIKTOK STUDIO</span></div><h2>视频数据</h2><div class="description">按作品 ID 查看已发布视频的播放量、点赞量和评论量</div><div class="actions"><a class="button" href="/video-stats">打开</a></div></article><article class="card"><div class="top"><span class="port">TIKTOK STUDIO</span></div><h2>评论管理</h2><div class="description">按比特浏览器窗口采集评论，查看各账号的留言和视频标题</div><div class="actions"><a class="button" href="/comments">打开</a></div></article>';const count=dashboardServices.filter(service=>service.running).length;summary.textContent=`${count} / ${dashboardServices.length} 个主力 Agent 运行中`;}
+function render(){const dashboardServices=dashboardAgentIds.map(id=>services.find(item=>item.id===id)).filter(Boolean);agentsHost.innerHTML=dashboardServices.map(cardHtml).join('')+'<article class="card"><div class="top"><span class="port">TIKTOK STUDIO</span></div><h2>视频数据</h2><div class="description">按作品 ID 查看已发布视频的播放量、点赞量和评论量</div><div class="actions"><a class="button" href="/video-stats">打开</a></div></article><article class="card"><div class="top"><span class="port">TIKTOK STUDIO</span></div><h2>评论管理</h2><div class="description">按比特浏览器窗口采集评论，查看各账号的留言和视频标题</div><div class="actions"><a class="button" href="/comments">打开</a></div></article><article class="card"><div class="top"><span class="port">TIKTOK BUSINESS SUITE</span></div><h2>私信管理</h2><div class="description">采集账号私信，查看多轮对话和中文译文，确认后发送回复</div><div class="actions"><a class="button" href="/messages">打开</a></div></article>';const count=dashboardServices.filter(service=>service.running).length;summary.textContent=`${count} / ${dashboardServices.length} 个主力 Agent 运行中`;}
 async function refresh(){try{const r=await fetch('/api/agent-services');const data=await r.json();services=data.services;render()}catch(e){summary.textContent='服务状态读取失败'}}
 refresh();setInterval(refresh,4000);
 </script></body></html>"""
@@ -818,8 +820,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
-        if path in ("/", "/comments", "/comments/logs", "/video-stats", "/video-stats/logs"):
-            page = {"/video-stats": "video_stats.html", "/video-stats/logs": "video_logs.html",
+        if path in ("/", "/messages", "/messages/logs", "/comments", "/comments/logs", "/video-stats", "/video-stats/logs"):
+            page = {"/messages": "messages.html", "/messages/logs": "message_logs.html",
+                    "/video-stats": "video_stats.html", "/video-stats/logs": "video_logs.html",
                     "/comments/logs": "comment_logs.html", "/comments": "comments.html"}.get(path)
             body = INDEX_HTML.encode("utf-8") if path == "/" else (ROOT / page).read_bytes()
             self.send_response(200)
@@ -847,7 +850,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         elif path in {"/api/agent-services", "/api/status"}:
             self.send_json(200, services_payload())
-        elif path == "/api/video-stats/history":
+        elif path in ("/api/video-stats/history", "/api/comments/history"):
             self.send_json(*comments_request(path + "?" + urlparse(self.path).query))
         elif path == "/api/video-stats/logs":
             self.send_json(200, collection_logs("video"))
@@ -856,14 +859,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, collection_schedule("video"))
             except (OSError, ValueError, KeyError):
                 self.send_json(503, {"error": "无法读取视频采集时间"})
-        elif path == "/api/comments/schedule":
+        elif path in ("/api/comments/schedule", "/api/messages/schedule"):
             try:
-                self.send_json(200, comment_schedule())
+                self.send_json(200, collection_schedule("message") if path.startswith("/api/messages/") else comment_schedule())
             except (OSError, ValueError, KeyError):
-                self.send_json(503, {"error": "无法读取评论采集时间"})
+                self.send_json(503, {"error": "无法读取采集时间"})
         elif path == "/api/comments/logs":
             self.send_json(200, comment_logs())
-        elif path in ("/api/comments", "/api/comments/profiles", "/api/video-stats"):
+        elif path in ("/api/comments", "/api/comments/profiles", "/api/comments/pending", "/api/video-stats", "/api/messages",
+                      "/api/messages/profiles", "/api/messages/logs", "/api/messages/pending"):
             self.send_json(*comments_request(path))
         elif path == "/api/global-paths":
             self.send_json(200, global_paths_payload())
@@ -889,17 +893,31 @@ class Handler(BaseHTTPRequestHandler):
                 if self.headers.get_content_type() != "application/json":
                     raise ValueError("需要 JSON 请求")
                 self.send_json(*comments_request(path, {"profile_id": self.read_json().get("profile_id")}))
-            elif path in ("/api/comments/preview", "/api/comments/execute", "/api/video-stats/sync",
-                          "/api/comments/schedule", "/api/video-stats/schedule"):
+            elif path in ("/api/messages/sync", "/api/messages/edit", "/api/messages/ignore",
+                          "/api/messages/regenerate", "/api/messages/preview", "/api/messages/execute",
+                          "/api/comments/edit", "/api/comments/ignore", "/api/comments/regenerate",
+                          "/api/messages/schedule", "/api/comments/preview", "/api/comments/execute", "/api/video-stats/sync",
+                          "/api/comments/schedule", "/api/comments/history", "/api/video-stats/schedule"):
                 origin = urlparse(self.headers.get("Origin", ""))
                 if (self.headers.get_content_type() != "application/json"
                         or origin.netloc != self.headers.get("Host")
                         or origin.hostname not in ("127.0.0.1", "localhost", "::1")):
                     raise ValueError("请从本机控制台操作")
-                if path == "/api/video-stats/schedule":
+                if path == "/api/messages/schedule":
+                    self.send_json(200, collection_schedule("message", self.read_json()))
+                elif path == "/api/video-stats/schedule":
                     self.send_json(200, collection_schedule("video", self.read_json()))
                 elif path == "/api/comments/schedule":
                     self.send_json(200, comment_schedule(self.read_json()))
+                elif path == "/api/comments/history":
+                    payload = self.read_json()
+                    profile_id = payload.get("profile_id") if isinstance(payload, dict) else None
+                    if not isinstance(profile_id, str) or not profile_id.strip():
+                        raise ValueError("请选择一个比特浏览器窗口")
+                    limit = payload.get("limit", 10)
+                    if type(limit) is not int or not 1 <= limit <= 20:
+                        raise ValueError("每批可采集 1 至 20 个视频")
+                    self.send_json(*comments_request(path, {"profile_id": profile_id, "limit": limit}))
                 else:
                     self.send_json(*comments_request(path, self.read_json()))
             elif path == "/api/global-paths":

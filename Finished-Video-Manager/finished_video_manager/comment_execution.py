@@ -10,32 +10,43 @@ from contextlib import closing
 from itertools import groupby
 from urllib.parse import unquote_plus, urlsplit
 
-from . import comments
+from . import comment_drafts, comments, history_execution
 
 
-def build_plan(path, keys):
+def build_plan(path, keys, revisions=None):
     if (not keys or not isinstance(keys, list) or not all(isinstance(k, str) for k in keys)
             or len(set(keys)) != len(keys)):
         raise ValueError("请重新选择待执行的评论")
+    if revisions is not None and (not isinstance(revisions, list) or len(revisions) != len(keys)):
+        raise ValueError("请重新勾选评论")
+    expected = dict(zip(keys, revisions)) if revisions is not None else {}
     data = comments.history(path)
     accounts = {a["owner"]: a for a in data["accounts"]}
     wanted = set(keys)
     items = []
     for row in data["comments"]:
-        if row["owner"] + ":" + row["cid"] not in wanted:
+        key = row["owner"] + ":" + row["cid"]
+        if key not in wanted:
             continue
+        if key in expected and expected[key] != row["revision"]:
+            raise ValueError("评论或草稿已变化，请刷新后重新勾选")
         previous = row["execution"]
         if previous and previous["state"] != "skipped":
             raise ValueError("包含已提交的评论，请刷新后重新预览")
         s = row.get("suggestion") or {}
+        if s.get("regenerating"):
+            raise ValueError("正在生成建议，请完成后重新勾选")
         action, reply = s.get("action"), s.get("reply", "")
         if action not in ("reply", "delete") or (action == "reply") != bool(reply.strip()):
             raise ValueError("建议不完整，请重新生成")
         if len(reply.encode("utf-16-le")) > 300:
             raise ValueError("回复超过 Studio 的 150 字符限制，请先精简文案")
         a = accounts[row["owner"]]
-        items.append({**row, "seq": a["seq"], "handle": a["handle"], "name": a["name"],
-                      "profile_id": a["profile_id"], "action": action, "reply": reply})
+        item = {**row, "seq": a["seq"], "handle": a["handle"], "name": a["name"],
+                "profile_id": a["profile_id"], "action": action, "reply": reply}
+        if item.get("history") is not None:
+            history_execution.validate(item)
+        items.append(item)
     if len(items) != len(keys):
         raise ValueError("部分评论已变化，请重新预览")
     return sorted(items, key=lambda x: (x["seq"], x["owner"]))
@@ -167,17 +178,28 @@ def process(path, browser, item, *, unreplied=False):
         record(path, item, "uncertain", "已进入提交步骤，回执未确认，请勿重复操作")
         submitted = True
 
+    if len(browser.contexts) != 1:
+        raise ValueError("无法确定该窗口的浏览器会话")
     page = browser.contexts[0].new_page()
+    historical = item.get("history") is not None
     try:
         page.set_default_timeout(6500)
-        cell = locate_cell(page, item, comments.read_studio(page, unreplied=unreplied))
-        if submit(page, item, cell, mark_submitting):
+        if historical:
+            success = history_execution.execute(page, item, LABELS["delete"], mark_submitting)
+        else:
+            cell = locate_cell(page, item, comments.read_studio(page, unreplied=unreplied))
+            success = submit(page, item, cell, mark_submitting)
+        if success:
             record(path, item, "done", "已回复" if item["action"] == "reply" else "已删除")
     except Exception as exc:
+        if historical and isinstance(exc, RuntimeError):
+            # Stop this window if TikTok asks for verification or limits access.
+            raise ValueError(str(exc)) from exc
         if not submitted:
-            record(path, item, "skipped", str(exc) if isinstance(exc, ValueError) else "无法读取 Studio 或定位控件，未提交")
+            message = "无法核对原视频或定位评论，未提交" if historical else "无法读取 Studio 或定位控件，未提交"
+            record(path, item, "skipped", str(exc) if isinstance(exc, ValueError) else message)
     finally:
-        page.close()
+        comments.close_collection_page(page)
 
 
 class Batch:
@@ -206,11 +228,17 @@ class Batch:
                 batches.append({**entry, "id": row["id"], "updated_at": row["updated_at"]})
             return {"batches": batches}
 
-    def prepare(self, path, keys):
+    def change(self, path, operation, payload):
         with self.lock:
             if self.status["running"]:
                 raise ValueError("正在执行上一批评论")
-            items = build_plan(path, keys)
+            return comment_drafts.change(path, operation, payload)
+
+    def prepare(self, path, keys, revisions=None):
+        with self.lock:
+            if self.status["running"]:
+                raise ValueError("正在执行上一批评论")
+            items = build_plan(path, keys, revisions)
             token = secrets.token_urlsafe(32)
             self.preview = (token, time.monotonic() + 600, keys, items)
             return {"token": token, "items": items}

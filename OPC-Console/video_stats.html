@@ -26,12 +26,14 @@ input{flex:1;min-width:185px}select{max-width:100%}#account{max-width:min(380px,
 td,th{padding:13px;text-align:right;white-space:nowrap;border-bottom:1px solid #293342}
 th{position:sticky;top:0;background:#202a37;font-weight:500}td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}
 td:first-child{white-space:normal;min-width:280px;max-width:415px;overflow-wrap:anywhere}tr:hover{background:#1e2836}
-td:nth-child(3){color:#77dfb3}footer{padding:14px 0}#log{white-space:pre-line;color:#ffd296;max-height:140px;overflow:auto}
+main > .table td:nth-child(4){color:#77dfb3}footer{padding:14px 0}#log{white-space:pre-line;color:#ffd296;max-height:140px;overflow:auto}
 dialog{color:inherit;background:#101721;border:1px solid #354459;border-radius:15px;padding:22px;width:min(900px,94vw)}
 dialog::backdrop{background:#03070dcc}dialog h2{margin:0}dialog p{overflow-wrap:anywhere}
 dialog td:first-child{min-width:155px}dialog td:nth-child(2),dialog th:nth-child(2){text-align:right}
 dialog td:nth-child(3){color:inherit}.up,dialog td.up{color:#77dfb3}.down,dialog td.down{color:#ff9b93}
-.daily{display:block;margin-top:6px;color:#8abbff;padding:3px 9px;font-size:12px}
+.tier{display:inline-block;margin:6px 6px 0 0;padding:3px 7px;border-radius:6px;background:#28364a;color:#bddaff;font-size:12px}
+.tier.L1{background:#163c35;color:#78e1bd}.tier.exception{color:#ffc185}
+.daily{display:inline-block;margin:6px 6px 0 0;color:#8abbff;padding:3px 9px;font-size:12px}
 nav{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-bottom:18px}
 nav a:first-child{margin-right:auto;color:#9eacbe}
 #schedule{background:none;border:0;padding:0;color:#9eacbe}
@@ -48,24 +50,25 @@ nav a:first-child{margin-right:auto;color:#9eacbe}
 <button id="schedule" aria-haspopup="dialog" disabled><span id="scheduleTime">读取采集时间…</span><b>修改</b></button>
 <a href="/video-stats/logs">执行日志 →</a></nav>
 <h1>视频数据</h1>
-<p>TikTok Studio · 发布队列中的视频累计数据。数字下方为较前一天的净变化，按北京时间每日最后一次成功采集计算。缺少前一天记录时显示「—」。</p>
+<p>TikTok Studio · 发布队列中的视频累计数据。当日变化只统计今天和昨天都有记录的视频。跨日变化按两次实际采集的间隔标注，不计入当日变化。</p>
 <div id="cards" role="group" aria-label="按统计项查看视频明细"></div>
 <section>
 <select id="account" aria-label="账号"></select>
+<select id="tier" aria-label="采集阶梯"></select>
 <button id="sync" disabled>采集所选账号</button><button id="stop" hidden>本窗口完成后停止</button>
 <input id="search" placeholder="搜索成品、产品、国家或作品 ID">
-<select id="sort" aria-label="排序"><option value="completed_at">最新发布</option><option value="play_delta">新增播放最多</option><option value="like_delta">新增点赞最多</option><option value="comment_delta">新增评论最多</option></select>
+<select id="sort" aria-label="排序"><option value="completed_at">最新发布</option><option value="like_delta">新增点赞最多</option><option value="comment_delta">新增评论最多</option></select>
 </section>
 <p id="status" role="status">正在读取发布记录…</p><div id="log"></div>
 <div id="detail" aria-live="polite"></div>
-<div class="table"><table><thead><tr><th>成品 / 作品 ID</th><th>发布账号 / 完成时间</th><th>播放量</th><th>点赞</th><th>评论</th><th>分享</th><th>收藏</th><th>采集时间</th></tr></thead><tbody></tbody></table></div>
+<div class="table"><table><thead><tr><th>成品 / 作品 ID</th><th>发布账号 / 完成时间</th><th>当日播放量变化</th><th>播放量</th><th>点赞</th><th>评论</th><th>分享</th><th>收藏</th><th>采集时间</th></tr></thead><tbody></tbody></table></div>
 <footer><span id="info"></span><section><button id="prev">上一页</button><button id="next">下一页</button></section></footer>
 <dialog id="scheduleDialog" aria-labelledby="scheduleTitle">
 <form id="scheduleForm">
 <h2 id="scheduleTitle">每日自动采集视频数据</h2>
 <label>采集时间（北京时间）<input id="dailyTime" type="time" required></label>
 <small id="scheduleHint"></small>
-<small>自动采集全部已核对作品，保存每日变化。请与评论采集时间错开。</small>
+<small>日采每天执行，周采和月采按账号错峰执行，归档作品暂停自动采集。请与评论采集时间错开。</small>
 <small id="scheduleError" class="error" role="alert"></small>
 <div class="row"><button type="button" id="scheduleCancel">取消</button><button id="scheduleSave">保存时间</button></div>
 </form>
@@ -73,9 +76,9 @@ nav a:first-child{margin-right:auto;color:#9eacbe}
 <dialog id="history">
 <header><h2>每日变化</h2><button id="closeHistory">关闭</button></header>
 <p id="videoTitle"></p>
-<small>北京时间 · 各日最后一次采集与前一天对比。首日或前一天未采集时，新增显示「—」。</small>
+<small>北京时间 · 每天保留最后一次成功采集。变化按相邻两次记录的实际间隔计算。</small>
 <p id="historyStatus" role="status"></p>
-<div class="table"><table><thead><tr><th>采集时间</th><th>累计播放</th><th>新增播放</th><th>累计点赞</th><th>新增点赞</th><th>累计评论</th><th>新增评论</th></tr></thead><tbody id="days"></tbody></table></div>
+<div class="table"><table><thead><tr><th>采集时间</th><th>间隔</th><th>累计播放</th><th>播放变化</th><th>累计点赞</th><th>点赞变化</th><th>累计评论</th><th>评论变化</th></tr></thead><tbody id="days"></tbody></table></div>
 </dialog>
 </main>
 <script>
@@ -105,9 +108,10 @@ async function showHistory(v){
   for(const day of days){
    const tr=$('days').insertRow();
    tr.insertCell().textContent=day.collected_at.slice(0,19);
+   tr.insertCell().textContent=day.span_days?day.span_days+' 天':'首日';
    for(const k of fields.slice(0,3)){
     tr.insertCell().textContent=fmt(day[k]);
-    change(tr.insertCell(),day[k.replace('_count','_delta')]);
+    change(tr.insertCell(),day['span_'+k.split('_')[0]]);
    }
   }
  }catch(e){if($('videoTitle').dataset.key===query.toString())$('historyStatus').textContent=e.message}
@@ -142,10 +146,13 @@ $('scheduleForm').onsubmit=async e=>{
 };
 loadSchedule();
 function selected(){return videos.filter(v=>!$('account').value||v.profile_id===$('account').value)}
-const sortHeaders=fields.map((field,i)=>{
+const tiers={'':'全部阶梯',L1:'日采',L2:'周采',L3:'月采',L4:'归档',pending:'待核对 ID',exception:'异常池'};
+for(const [key,label] of Object.entries(tiers))$('tier').add(new Option(label,key));
+const sortFields=['play_delta',...fields];
+const sortHeaders=sortFields.map((field,i)=>{
  const th=document.querySelector('main > .table thead tr').cells[i+2];
  const button=document.createElement('button'),label=th.textContent;
- const asc=field.replace('_count','_asc');
+ const asc=field+'_asc';
  $('sort').add(new Option(label+'从高到低',field),2*i);
  $('sort').add(new Option(label+'从低到高',asc),2*i+1);
  button.textContent=label;
@@ -179,14 +186,20 @@ views.forEach(([label,,metric],i)=>{
 });
 function render(){
  const q=$('search').value.trim().toLowerCase(),order=$('sort').value;
- const asc=order.endsWith('_asc'),key=order.replace('_asc','_count');
+ const asc=order.endsWith('_asc'),key=order.replace(/_asc$/,'');
  sortHeaders.forEach((th,i)=>{
-  if(fields[i]===key)th.setAttribute('aria-sort',asc?'ascending':'descending');
+  if(sortFields[i]===key)th.setAttribute('aria-sort',asc?'ascending':'descending');
   else th.removeAttribute('aria-sort');
  });
- const base=selected().filter(v=>[v.video_name,v.product_code,v.country,v.post_id].join(' ').toLowerCase().includes(q));
+ const scope=selected().filter(v=>[v.video_name,v.product_code,v.country,v.post_id].join(' ').toLowerCase().includes(q));
+ for(const option of $('tier').options){
+  const count=option.value?scope.filter(v=>v.collect_tier===option.value).length:scope.length;
+  option.textContent=tiers[option.value]+'（'+count+'）';
+ }
+ const base=scope.filter(v=>!$('tier').value||v.collect_tier===$('tier').value);
  const [label,match,metric]=views[active];
  const rows=base.filter(match);
+ page=Math.min(page,Math.max(0,Math.ceil(rows.length/size)-1));
  rows.sort((a,b)=>{
   if(key==='completed_at')return b[key].localeCompare(a[key]);
   if(a[key]==null||b[key]==null)return Number(a[key]==null)-Number(b[key]==null);
@@ -210,22 +223,43 @@ function render(){
    const button=document.createElement('button');button.className='daily';button.textContent='每日变化';
    button.onclick=()=>showHistory(v);tr.cells[0].append(button);
   }
+  const tag=document.createElement('span');tag.className='tier '+v.collect_tier;
+  tag.textContent=tiers[v.collect_tier];tr.cells[1].append(tag);
+  if(v.next_collect_at){
+   const next=document.createElement('small');next.textContent='下次计划 '+v.next_collect_at;tr.cells[1].append(next);
+  }
+  if(v.post_id){
+   const button=document.createElement('button');button.className='daily';button.disabled=busy;
+   button.textContent='强制采集本条';button.onclick=()=>single(v,false);tr.cells[0].append(button);
+   if(v.collect_tier==='L4'){
+    const resume=document.createElement('button');resume.className='daily';resume.disabled=busy;
+    resume.textContent='重新跟踪';resume.onclick=()=>single(v,true);tr.cells[0].append(resume);
+   }
+  }else if(v.collect_tier==='exception'){
+   const note=document.createElement('small');note.textContent='超过 7 天，请到发布队列手动核对';tr.cells[1].append(note);
+  }
+  change(tr.insertCell(),v.play_delta);
   for(const k of fields){
    const cell=tr.insertCell();cell.textContent=fmt(v[k]);
-   if(fields.indexOf(k)<3&&v.collected_at){
-    const delta=document.createElement('small');change(delta,v[k.replace('_count','_delta')]);cell.append(delta);
+   if(['play_count','like_count','comment_count'].includes(k)&&v.span_days){
+    const delta=document.createElement('small');change(delta,v['span_'+k.split('_')[0]]);
+    delta.prepend((v.span_days===1?'日':v.span_days+'日')+' ');cell.append(delta);
    }
   }
   tr.insertCell().textContent=v.collected_at?.slice(0,19)||(v.post_id?'未采集':'待核对 ID');
  }
  $('info').textContent=rows.length?'共 '+rows.length+' 条 · 第 '+(page+1)+' / '+Math.ceil(rows.length/size)+' 页':'没有符合条件的作品';
  $('prev').disabled=!page;$('next').disabled=(page+1)*size>=rows.length;
- $('sync').textContent=$('account').value?'采集所选账号':'采集全部账号';
+ $('sync').textContent=$('account').value?'强制全量采集所选账号':'强制全量采集全部账号';
  $('sync').disabled=busy||!selected().some(v=>v.post_id);
  document.querySelector('.table').scrollTop=0;
 }
 async function load(){
- videos=(await api('video-stats')).videos;
+ const data=await api('video-stats');
+ videos=data.videos;
+ for(const v of videos){
+  if(v.collected_at?.slice(0,10)!==data.date)v.play_delta=v.like_delta=v.comment_delta=null;
+ }
  const select=$('account'),old=select.value;
  const names=new Map(videos.map(v=>[v.profile_id,v.profile_name]));
  let profiles=[];
@@ -239,9 +273,22 @@ async function load(){
  select.value=old;if(select.selectedIndex<0)select.value='';
  page=0;render();
 }
+async function single(v,retrack){
+ if(busy)return;
+ busy=true;$('account').disabled=true;render();
+ $('status').textContent='正在采集作品 '+v.post_id;
+ const current=page,scroll=document.querySelector('.table').scrollTop;
+ try{
+  await api('video-stats/sync',{profile_id:v.profile_id,post_id:v.post_id,retrack});
+  await load();
+  page=current;
+  $('status').textContent='作品 '+v.post_id+(retrack?' 已恢复日采':' 已更新，原采集阶梯不变');
+ }catch(e){$('status').textContent=e.message}
+ finally{busy=false;$('account').disabled=false;render();document.querySelector('.table').scrollTop=scroll}
+}
 $('sync').onclick=async()=>{
  const groups=new Map(selected().filter(v=>v.post_id).map(v=>[v.profile_id,v.profile_name]));
- if(groups.size>1&&!confirm('依次采集 '+groups.size+' 个比特浏览器窗口，请保持本页打开。搜索条件仅筛选展示结果。'))return;
+ if(!confirm('强制采集 '+groups.size+' 个账号的全部已核对作品（含归档），不受阶梯和搜索筛选影响。请保持本页打开。'))return;
  busy=true;stop=false;$('account').disabled=true;$('stop').hidden=groups.size<2;$('log').textContent='';render();
  let n=0,updated=0,issues=0;
  for(const [profile_id,name] of groups){
@@ -257,8 +304,8 @@ $('sync').onclick=async()=>{
  busy=false;$('account').disabled=false;$('stop').hidden=true;render();
 };
 $('stop').onclick=()=>{stop=true};
-for(const id of ['account','search','sort'])$(id).oninput=()=>{page=0;render()};
+for(const id of ['account','search','sort','tier'])$(id).oninput=()=>{page=0;render()};
 $('prev').onclick=()=>{page--;render()};$('next').onclick=()=>{page++;render()};
-load().then(()=>$('status').textContent='点击上方卡片查看明细，点击「已发布」返回全部。卡片和搜索仅筛选展示结果，采集仍按账号执行。').catch(e=>$('status').textContent=e.message);
+load().then(()=>$('status').textContent='点击上方卡片查看明细，点击「已发布」返回全部。强制全量按账号采集，包含归档作品，不受阶梯和搜索筛选影响。').catch(e=>$('status').textContent=e.message);
 </script>
 </html>

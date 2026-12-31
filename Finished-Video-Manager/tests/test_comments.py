@@ -16,6 +16,70 @@ def feed(*ids, more=False):
 
 
 class CommentsTest(unittest.TestCase):
+    def test_only_standalone_emoji_reactions_are_ignored(self):
+        for text in ("❤", "♥️ ☺", "👍🏽", "👨‍👩‍👧‍👧", "🇲🇾", "[Senyum][Merayu][Terkejut]💃"):
+            self.assertTrue(comments.emoji_only(text), text)
+        for text in ("", "  ", "\ufe0f", "好👍", "1", "3😂", "❤️!", "@🥰", "[order]", ","):
+            self.assertFalse(comments.emoji_only(text), text)
+
+    def test_studio_ignores_empty_comments_with_or_without_media(self):
+        from finished_video_manager import comment_drafts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "comments.sqlite3"
+            profile = {"id": "p", "seq": 1, "name": "window"}
+            data = feed("1", "2", "3", "4")
+            a, b, c, d = data["comments"]
+            del a["text"]
+            b.update(text="  ", imageList=["image"])
+            c.update(text="Price?", imageList=["image"])
+            d.update(text=",")
+
+            def sync():
+                media = set()
+                rows, _ = comments.parse_page(data, media=media)
+                comments.save(path, profile, "a", "first", rows, True, media)
+                return {r["cid"]: r for r in comments.history(path)["comments"]}
+
+            first = sync()
+            for cid in ("1", "2"):
+                self.assertEqual(first[cid]["execution"]["state"], "ignored")
+                self.assertIn("非文字", first[cid]["execution"]["detail"])
+            self.assertIsNone(first["3"]["execution"])
+            self.assertIsNone(first["4"]["execution"])
+            self.assertEqual(sync()["2"]["execution"], first["2"]["execution"])
+            comment_drafts.change(path, "edit", dict(first["2"], action="reply", reply="Hi"))
+            a["text"] = "Price?"
+            again = sync()
+            self.assertIsNone(again["1"]["execution"])
+            self.assertIsNone(again["2"]["execution"])
+            self.assertEqual(again["2"]["suggestion"]["reply"], "Hi")
+
+    def test_studio_ignores_emoji_locally_and_preserves_manual_override(self):
+        from finished_video_manager import comment_drafts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "comments.sqlite3"
+            profile = {"id": "p", "seq": 1, "name": "window"}
+            data = feed("1", "2", "3")
+            for item in data["comments"]:
+                item["text"] = "🥰"
+            data["comments"][1]["imageList"] = ["image"]
+            media = set()
+            rows, _ = comments.parse_page(data, media=media)
+            def sync():
+                comments.save(path, profile, "a", "first", rows, True, media)
+                return {r["cid"]: r for r in comments.history(path)["comments"]}
+            first = sync()
+            self.assertEqual(first["1"]["execution"]["state"], "ignored")
+            self.assertIsNone(first["2"]["execution"])
+            comment_drafts.change(path, "edit", dict(first["1"], action="reply", reply="Hi"))
+            rows["3"] = ("guest", "Price? 🥰", "product", 1730000000, 2)
+            again = sync()
+            self.assertIsNone(again["1"]["execution"])
+            self.assertEqual(again["1"]["suggestion"]["reply"], "Hi")
+            self.assertIsNone(again["3"]["execution"])
+
     def test_local_suggestions_are_bound_to_the_saved_comment(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "comments.sqlite3"
@@ -70,8 +134,45 @@ class CommentsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 comments.collect(browser)
         page.close.assert_called_once()
+        page.is_closed.assert_called_once()
         context.close.assert_not_called()
         browser.close.assert_not_called()
+
+    def test_no_window_close_when_collection_tab_still_open(self):
+        page = Mock()
+        page.is_closed.return_value = False
+        with self.assertRaisesRegex(ValueError, "采集标签页关闭"):
+            comments.close_collection_page(page)
+        page.close.assert_called_once()
+
+    def test_sync_verifies_temporary_tab_before_closing_window(self):
+        original, page = Mock(), Mock()
+        context = Mock(pages=[original])
+        context.new_page.return_value = page
+        profile = {"id": "selected", "name": "window"}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(web, "DATA_ROOT", Path(tmp)), \
+             patch.object(web, "comment_profiles", return_value=[profile]), \
+             patch("playwright.sync_api.sync_playwright"), \
+             patch.object(web, "comment_browser", return_value=Mock(contexts=[context])), \
+             patch.object(comments, "read_studio", return_value=("owner", "handle", {}, True)) as read, \
+             patch.object(web, "close_comment_window") as close_window:
+            page.is_closed.return_value = False
+            with self.assertRaisesRegex(ValueError, "采集标签页关闭"):
+                web.sync_comments("selected")
+            close_window.assert_not_called()
+            page.reset_mock()
+            page.is_closed.return_value = True
+
+            def check_order(profile_id):
+                read.assert_called_with(page, media=set())
+                page.close.assert_called_once()
+                page.is_closed.assert_called_once()
+
+            close_window.side_effect = check_order
+            self.assertTrue(web.sync_comments("selected")["browser_closed"])
+            close_window.assert_called_once_with("selected")
+            original.close.assert_not_called()
 
     def test_only_reply_mode_selects_unreplied_and_discards_initial_rows(self):
         page = Mock()

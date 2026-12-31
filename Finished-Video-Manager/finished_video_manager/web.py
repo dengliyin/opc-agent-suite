@@ -24,7 +24,7 @@ from typing import Any
 from opc_shared.ui_theme import send_theme_css
 from opc_shared.vault_snapshot import cached_or_empty, load_snapshot, refresh_snapshot
 
-from . import comment_execution, comments, post_verification, video_stats
+from . import comment_drafts, comment_execution, comments, history_collection, message_browser, messages, post_verification, video_stats
 from .photo_library import photo_file_revision, safe_photo_path, scan_photo_groups, trash_photo_groups, trash_single_photo
 from .photo_page import PHOTO_PAGE_HTML
 from .publish_queue import REEL_PLATFORMS, PublishQueue, require_tiktok_platform, require_video_platform
@@ -64,6 +64,8 @@ PRODUCT_INFO_ROOT = VAULT_ROOT / "wiki" / "产品" / "产品信息"
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm"}
 COMMENT_LOCK = threading.Lock()
 COMMENT_BATCH = comment_execution.Batch()
+HISTORY_BATCH = history_collection.Batch()
+MESSAGE_BATCH = messages.Batch()
 VERIFICATION = post_verification.Verification()
 PUBLISH_LOCK = threading.Lock()
 PHOTO_LIBRARY_LOCK = threading.Lock()
@@ -852,11 +854,20 @@ def comment_profiles() -> list[dict]:
     ]
 
 
-def close_comment_window(profile_id: str) -> None:
+def close_comment_window(profile_id: str, *, scheduled_inbox=False) -> None:
     if PUBLISH_LOCK.locked():
         raise RuntimeError("正在发布，已保留窗口")
-    close_bitbrowser_profile({"profile_id": profile_id})
-    for _ in range(10):
+    try:
+        close_bitbrowser_profile({"profile_id": profile_id})
+    except (OSError, ValueError, RuntimeError):
+        # Closing the last restored tab can already have closed the profile.
+        if not scheduled_inbox:
+            raise
+        status = bitbrowser_post("/browser/ports", {}, timeout=3)
+        if status.get("success") and isinstance(status.get("data"), dict) and profile_id not in status["data"]:
+            return
+        raise
+    for _ in range(30 if scheduled_inbox else 10):
         status = bitbrowser_post("/browser/ports", {}, timeout=3)
         if not status.get("success") or not isinstance(status.get("data"), dict):
             break
@@ -926,6 +937,37 @@ def verification_duration(value):
 
 
 @contextmanager
+def history_window(profile, *, keep_open=False):
+    from playwright.sync_api import sync_playwright
+
+    if PUBLISH_LOCK.locked() or publish_task_is_running():
+        raise ValueError("正在发布，请稍后续采")
+    if not any(all(p[k] == profile[k] for k in ("id", "seq", "name")) for p in comment_profiles()):
+        raise ValueError("窗口信息已变化，请重新采集近期评论")
+    ports = bitbrowser_post("/browser/ports", {}).get("data")
+    if not isinstance(ports, dict):
+        raise ValueError("无法确认已打开的窗口")
+    with sync_playwright() as pw:
+        browser = comment_browser(pw, profile["id"], ports)
+        if len(browser.contexts) != 1:
+            raise ValueError("无法确认浏览器会话")
+        try:
+            yield browser
+        except history_collection.RateLimited:
+            if not keep_open and profile["id"] not in ports and not publish_task_is_running():
+                close_comment_window(profile["id"])
+            raise
+        except history_collection.SiteMaintenance as exc:
+            if publish_task_is_running():
+                raise ValueError("正在发布，已保留窗口并暂停续采") from exc
+            exc.keep_open = keep_open or profile["id"] in ports
+            close_comment_window(profile["id"])
+            raise
+        if not keep_open and profile["id"] not in ports:
+            close_comment_window(profile["id"])
+
+
+@contextmanager
 def execution_window(item):
     from playwright.sync_api import sync_playwright
 
@@ -943,6 +985,59 @@ def execution_window(item):
             yield browser
         finally:
             close_comment_window(profile_id)
+
+
+def collect_messages(path, profile, full, *, scheduled=False):
+    from playwright.sync_api import sync_playwright
+
+    if PUBLISH_LOCK.locked() or publish_task_is_running():
+        raise ValueError("正在发布，请稍后再采集")
+    profile_id = profile["id"]
+    status = bitbrowser_post("/browser/ports", {})
+    ports = status.get("data")
+    if not status.get("success") or not isinstance(ports, dict):
+        raise ValueError("无法确认比特浏览器窗口状态")
+    result = dict(complete=False, browser_closed=False)
+    close_window = False
+    try:
+        with sync_playwright() as pw:
+            # A launch may succeed even when CDP fails. Do not close a pre-existing
+            # browser that we never connected to.
+            close_window = profile_id not in ports
+            browser = comment_browser(pw, profile_id, ports)
+            close_window = False
+            result["page_closed"] = False
+            try:
+                result.update(message_browser.collect(browser, path, profile, full, scheduled=scheduled))
+            except message_browser.InboxCloseError as exc:
+                result["close_error"] = str(exc)
+                return result
+            except Exception as exc:
+                result["error"] = str(exc)[:300] or "窗口采集失败"
+            # inbox() closed the temporary page, including on collection failure.
+            try:
+                if not browser.is_connected():
+                    status = bitbrowser_post("/browser/ports", {}, timeout=3)
+                    ports = status.get("data")
+                    if not status.get("success") or not isinstance(ports, dict) or profile_id in ports:
+                        raise RuntimeError("比特窗口已断开连接，无法确认私信页关闭")
+                    result.update(page_closed=True, browser_closed=True)
+                    return result
+                message_browser.close_restored_inboxes(browser)
+            except Exception as exc:
+                result["close_error"] = str(exc)[:240] or "未确认私信页关闭"
+                return result
+            close_window = result["page_closed"] = True
+    except Exception as exc:
+        result["error"] = str(exc)[:300] or "比特窗口连接失败"
+    finally:
+        if close_window:
+            try:
+                close_comment_window(profile_id, scheduled_inbox=True)
+                result["browser_closed"] = True
+            except (OSError, ValueError, RuntimeError) as exc:
+                result["close_error"] = str(exc)[:240] or "未确认窗口关闭"
+    return result
 
 
 def sync_comments(profile_id: str) -> dict:
@@ -5183,7 +5278,7 @@ QUEUE_HTML = r"""<!doctype html>
     <form onsubmit="event.preventDefault(); saveVerifyTime()">
       <h2 id="verifyTimeHeading">每日自动核对作品</h2>
       <label>核对时间（北京时间）<input id="verifyTime" type="time" required></label>
-      <p>逐个窗口核对所有已发布但没有作品 ID 的 TikTok 视频，不受列表筛选影响，不会重新发布。</p>
+      <p>逐个窗口核对发布 7 天内缺少作品 ID 的 TikTok 视频。超过 7 天的作品可手动核对，不会重新发布。</p>
       <p class="statusText" id="verifyNextRun"></p>
       <div class="error" id="verifyTimeError" role="alert"></div>
       <div class="toolbarActions">
@@ -5717,13 +5812,32 @@ class Handler(BaseHTTPRequestHandler):
                                                             query.get("post_id", [""])[0]))
             elif parsed.path == "/api/video-stats":
                 json_response(self, 200, video_stats.report(DATA_ROOT / "video_stats.sqlite3", get_publish_queue().payload()))
+            elif parsed.path == "/api/messages":
+                payload = messages.history(DATA_ROOT / "comments.sqlite3")
+                json_response(self, 200, dict(payload, batch=MESSAGE_BATCH.status, limit=messages.limit()))
+            elif parsed.path == "/api/messages/logs":
+                json_response(self, 200, MESSAGE_BATCH.logs(DATA_ROOT / "comments.sqlite3"))
+            elif parsed.path == "/api/messages/pending":
+                with messages.database(DATA_ROOT / "comments.sqlite3") as db:
+                    pending = db.execute("""SELECT 1 FROM dm_threads WHERE status='pending'
+                        OR (status='replied' AND intent='') LIMIT 1""").fetchone()
+                batch = MESSAGE_BATCH.status
+                payload = {"pending": bool(pending)}
+                if batch.get("scheduled") and not batch["running"] and batch.get("error"):
+                    payload["stopped"] = {"id": batch["id"], "seq": batch["seq"]}
+                json_response(self, 200, payload)
             elif parsed.path == "/api/comments":
                 payload = comments.history(DATA_ROOT / "comments.sqlite3")
                 payload["batch"] = COMMENT_BATCH.status
                 json_response(self, 200, payload)
+            elif parsed.path == "/api/comments/pending":
+                json_response(self, 200, {"rows": comment_drafts.pending(DATA_ROOT / "comments.sqlite3")})
+            elif parsed.path == "/api/comments/history":
+                profile_id = urllib.parse.parse_qs(parsed.query).get("profile_id", [""])[0]
+                json_response(self, 200, HISTORY_BATCH.status(DATA_ROOT / "comments.sqlite3", profile_id))
             elif parsed.path == "/api/comments/logs":
                 json_response(self, 200, COMMENT_BATCH.logs(DATA_ROOT / "comments.sqlite3"))
-            elif parsed.path == "/api/comments/profiles":
+            elif parsed.path in ("/api/comments/profiles", "/api/messages/profiles"):
                 json_response(self, 200, {"profiles": comment_profiles()})
             elif parsed.path == "/api/bitbrowser/profiles":
                 json_response(self, 200, list_bitbrowser_profiles())
@@ -5765,12 +5879,18 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/video-stats/sync":
                 if self.headers.get_content_type() != "application/json" or self.headers.get("Origin"):
                     raise ValueError("请从控制台视频数据页操作")
-                profile_id = read_json_body(self).get("profile_id")
+                payload = read_json_body(self)
+                profile_id = payload.get("profile_id")
+                post_id = payload.get("post_id")
+                if "post_id" in payload and (not isinstance(post_id, str) or not post_id.isdecimal()):
+                    raise ValueError("作品 ID 无效")
                 if not COMMENT_LOCK.acquire(blocking=False):
                     raise ValueError("浏览器正在处理其他任务，请稍后重试")
                 try:
                     result = video_stats.sync(DATA_ROOT / "video_stats.sqlite3", get_publish_queue().payload(),
-                                              profile_id, verification_page, PUBLISH_LOCK.locked)
+                                              profile_id, verification_page, PUBLISH_LOCK.locked,
+                                              scheduled=payload.get("scheduled") is True, post_id=post_id,
+                                              retrack=payload.get("retrack") is True)
                 except ValueError:
                     raise
                 except Exception:
@@ -5778,19 +5898,37 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     COMMENT_LOCK.release()
                 json_response(self, 200, result)
+            elif parsed.path in ("/api/messages/sync", "/api/messages/edit", "/api/messages/ignore",
+                                 "/api/messages/regenerate", "/api/messages/preview", "/api/messages/execute"):
+                if self.headers.get_content_type() != "application/json" or self.headers.get("Origin"):
+                    raise ValueError("请从私信管理页面操作")
+                result = MESSAGE_BATCH.request(DATA_ROOT / "comments.sqlite3", parsed.path.split("/")[-1],
+                                               read_json_body(self), COMMENT_LOCK, comment_profiles,
+                                               collect_messages, execution_window)
+                json_response(self, 200, result)
+            elif parsed.path == "/api/comments/history":
+                if self.headers.get_content_type() != "application/json" or self.headers.get("Origin"):
+                    raise ValueError("请从评论管理页面操作")
+                result = HISTORY_BATCH.start(DATA_ROOT / "comments.sqlite3", read_json_body(self),
+                                             COMMENT_LOCK, history_window)
+                json_response(self, 200, result)
             elif parsed.path == "/api/comments/sync":
                 if self.headers.get_content_type() != "application/json":
                     raise ValueError("需要 JSON 请求")
                 json_response(self, 200, sync_comments(read_json_body(self).get("profile_id")))
-            elif parsed.path in ("/api/comments/preview", "/api/comments/execute"):
+            elif parsed.path in ("/api/comments/preview", "/api/comments/execute", "/api/comments/edit",
+                                 "/api/comments/ignore", "/api/comments/regenerate"):
                 if self.headers.get_content_type() != "application/json" or self.headers.get("Origin"):
                     raise ValueError("请从评论管理页面操作")
                 payload = read_json_body(self)
                 path = DATA_ROOT / "comments.sqlite3"
-                if parsed.path.endswith("/preview"):
-                    result = COMMENT_BATCH.prepare(path, payload.get("keys"))
-                else:
+                operation = parsed.path.split("/")[-1]
+                if operation == "preview":
+                    result = COMMENT_BATCH.prepare(path, payload.get("keys"), payload.get("revisions"))
+                elif operation == "execute":
                     result = COMMENT_BATCH.start(path, payload, COMMENT_LOCK, execution_window)
+                else:
+                    result = COMMENT_BATCH.change(path, operation, payload)
                 json_response(self, 200, result)
             elif parsed.path == "/api/tiktok/prepare-upload":
                 payload = read_json_body(self)

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>私信执行日志 · OPC 控制台</title>
+<style>
+:root{color-scheme:dark;--muted:#9baabb;--line:#29313b}
+*{box-sizing:border-box}
+body{margin:0;background:#0c1016;color:#f3f5f7;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:960px;margin:auto;padding:28px clamp(14px,4vw,32px)}
+a,time,p{color:var(--muted)}a{text-decoration:none}a:hover{color:white}
+h1{font-size:30px;margin:18px 0 24px}
+article{border:1px solid var(--line);border-radius:16px;background:#141a22;margin-bottom:16px}
+header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+header,ul{padding:16px 20px}h2{font-size:17px;margin:0}time{font-size:13px}
+p{margin:0 20px 16px}#notice{margin-left:0}
+ul{display:flex;gap:8px 18px;flex-wrap:wrap;border-top:1px solid var(--line);list-style:none;margin:0;overflow-wrap:anywhere}
+li{color:#89b9ff}.warning{color:#ffc185}
+summary{cursor:pointer;color:#89b9ff;padding:10px 20px;border-top:1px solid var(--line)}
+details ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr))}
+details li{color:var(--muted)}.success{color:#6bdcb4}
+</style>
+<main>
+<a href="/messages">← 返回私信管理</a>
+<h1>私信执行日志</h1>
+<p id="notice" role="status">正在读取日志…</p>
+<div id="logs"></div>
+</main>
+<script>
+const logs=document.getElementById('logs'),notice=document.getElementById('notice');
+function add(parent,tag,text){
+  const node=document.createElement(tag);node.textContent=text;parent.append(node);return node;
+}
+const stamp=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'});
+function collection(card,header,b){
+  const rows=b.windows,done=rows.filter(w=>w.complete).length,closed=rows.filter(w=>w.browser_closed).length;
+  const issues=rows.filter(w=>w.error||w.close_error||w.skipped||!w.complete||w.page_closed===false||!w.browser_closed);
+  const stale=b.running&&Date.now()/1000-b.updated_at>900;
+  const stage=stale?'进度超过 15 分钟未更新':b.running?'采集中'+(b.seq?' #'+b.seq:''):
+    b.error?'已停止':issues.length||done!==b.total?'需检查':'已完成';
+  const mode=b.full==null?'':b.full?'全量':'增量';
+  const title=add(header,'h2',(b.scheduled?'自动':'手动')+mode+'采集私信 · '+stage);
+  title.className=stage==='已完成'?'success':b.running&&!stale?'':'warning';
+  add(header,'time',stamp(b.started_at)+' 开始 · '+stamp(b.updated_at)+(b.running?' 更新':' 结束'));
+  const sum=key=>rows.reduce((n,w)=>n+(w[key]||0),0);
+  if(b.total)add(card,'p',['完成采集 '+done+'/'+b.total,'读取 '+sum('received')+' 个会话',
+    rows.some(w=>w.requests!=null)?'其中消息请求 '+sum('requests')+' 个':'','新增 '+sum('added')+' 个会话',
+    rows.some(w=>w.unchanged!=null)?'跳过 '+sum('unchanged')+' 个未变会话':'',
+    sum('skipped')?'未核实 '+sum('skipped')+' 个':'','已关闭 '+closed+'/'+b.total+' 个窗口'].filter(Boolean).join(' · '));
+  if(b.error)add(card,'p',b.error).className='warning';
+  if(b.unprocessed?.length)add(card,'p','未处理窗口 '+b.unprocessed.map(n=>'#'+n).join('、')).className='warning';
+  else if(!b.running&&b.total>rows.length)add(card,'p','还有 '+(b.total-rows.length)+' 个窗口无采集记录').className='warning';
+  if(issues.length)add(card,'p','需检查窗口 '+issues.map(w=>'#'+w.seq).join('、')).className='warning';
+  if(rows.length){
+    const details=add(card,'details','');
+    details.dataset.start=b.started_at;
+    details.open=!!logs.querySelector('details[open][data-start="'+b.started_at+'"]');
+    add(details,'summary','窗口明细（'+rows.length+'）');
+    const list=add(details,'ul','');
+    for(const w of rows){
+      const text=[w.received!=null?'读取 '+w.received:'',w.requests!=null?'其中消息请求 '+w.requests:'',
+        w.added!=null?'新增 '+w.added:'',w.unchanged!=null?'跳过 '+w.unchanged+' 个未变会话':'',w.skipped!=null?'未核实 '+w.skipped:'',w.complete?'完整':'未完整',
+        w.page_closed==null?'':w.page_closed?'私信页已关闭':'私信页未确认关闭',
+        w.browser_closed?'窗口已关闭':w.browser_closed===false?'窗口未关闭':'窗口关闭状态未知',
+        w.retry_reason?'已重试，首次异常为 '+w.retry_reason:'',w.error,w.close_error].filter(Boolean).join(' · ');
+      const entry=add(list,'li','#'+w.seq+' · '+text);
+      if(issues.includes(w))entry.className='warning';
+    }
+  }
+  return b.running&&!stale;
+}
+async function load(){
+  try{
+    const response=await fetch('/api/messages/logs',{cache:'no-store'});
+    if(!response.ok)throw Error();
+    const {batches,collections=[],warning}=await response.json();
+    const cards=document.createDocumentFragment();
+    let refresh=false;
+    const entries=[...collections,...batches].sort((a,b)=>b.updated_at-a.updated_at);
+    for(const b of entries){
+      const card=add(cards,'article',''),header=add(card,'header','');
+      if(b.started_at&&!b.counts){
+        if(collection(card,header,b))refresh=true;
+        continue;
+      }
+      const stage=b.interrupted?'执行中断':b.running?'正在执行'+(b.seq?' #'+b.seq:''):'处理结束';
+      const title=add(header,'h2','私信回复 · 批次 '+b.id+' · '+stage+' · '+b.processed+'/'+b.total);
+      if(b.interrupted||b.counts.failed||b.counts.review)title.className='warning';
+      else if(!b.running)title.className='success';
+      add(header,'time','记录于 '+stamp(b.updated_at));
+      const c=b.counts;
+      add(card,'p','本批已回复 '+(c.replied||0)+' · 发送失败 '+(c.failed||0)+' · 人工复核 '+(c.review||0));
+      if(b.windows.length){
+        const list=add(card,'ul','');
+        for(const line of b.windows){
+          const entry=add(list,'li',line);
+          if(!line.endsWith('已回复'))entry.className='warning';
+        }
+      }
+    }
+    logs.replaceChildren(cards);
+    notice.textContent=warning||(entries.length?'':'暂无执行日志');
+    if(refresh||warning||batches.some(b=>b.running))setTimeout(load,5000);
+  }catch{
+    notice.textContent='日志读取失败，正在重试…';
+    setTimeout(load,5000);
+  }
+}
+load();
+</script>
+</html>
