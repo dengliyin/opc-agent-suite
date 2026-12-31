@@ -43,7 +43,13 @@ function collection(cards,b){
   add(header,'time',stamp(b.started_at)+' 开始 · '+stamp(b.updated_at)+(b.running?' 更新':' 结束'));
   const updated=b.windows.reduce((n,w)=>n+w.updated,0);
   if(b.total)add(card,'p','完整账号 '+done+'/'+b.total+' · 更新视频 '+updated.toLocaleString()+'/'+b.videos.toLocaleString());
-  if(b.comparable){
+  if(b.tiered){
+    const signed=n=>n.toLocaleString('zh-CN',{signDisplay:'exceptZero'});
+    if(!b.total&&!b.error&&!b.running)add(card,'p','今天没有到期作品');
+    if(b.comparable)add(card,'p','活跃日增（'+b.comparable+' 条） · 播放 '+signed(b.play_delta)+' · 点赞 '+signed(b.like_delta)+' · 评论 '+signed(b.comment_delta));
+    if(b.inspected)add(card,'p','巡检回补（'+b.inspected+' 条） · 较上次采集播放 '+signed(b.inspection_play)+'，不计入活跃日增');
+    if(b.baseline)add(card,'p',b.baseline+' 条首次采集或缺少前一天记录，未计入日增');
+  }else if(b.comparable){
     const signed=n=>n.toLocaleString('zh-CN',{signDisplay:'exceptZero'});
     add(card,'p','新增播放 '+signed(b.play_delta)+' · 新增点赞 '+signed(b.like_delta)+' · 新增评论 '+signed(b.comment_delta)+' · '+b.comparable+' 条可与前一天对比');
   }

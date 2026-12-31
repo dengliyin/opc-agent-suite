@@ -6,11 +6,13 @@ import re
 import threading
 import time
 from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from .comments import USER
-from .post_match import earliest_time, match_posts
+from .post_match import TIME_FORMAT, earliest_time, match_posts
 
 
 STUDIO = "https://www.tiktok.com/tiktokstudio/content"
@@ -24,7 +26,7 @@ class StudioScan(NamedTuple):
     error: str = ""
 
 
-def read_studio(page, since, stopped, *, counters=()):
+def read_studio(page, since, stopped, *, counters=(), target_ids=None):
     from playwright.sync_api import Error as PlaywrightError
 
     # Studio virtualizes the rows and rounds dates to minutes. Use its own list
@@ -95,7 +97,7 @@ def read_studio(page, since, stopped, *, counters=()):
             if page_oldest != oldest:
                 oldest = page_oldest
                 deadline = time.monotonic() + 20
-            complete = not data["has_more"] or 0 < oldest < since
+            complete = not data["has_more"] or 0 < oldest < since or (target_ids is not None and target_ids <= posts.keys())
         if time.monotonic() >= min(deadline, limit) and not (handle and complete):
             error = error or "Studio 作品列表加载超时，请检查登录或网络后重新核对"
         if error and not (handle and oldest):
@@ -115,6 +117,14 @@ def read_studio(page, since, stopped, *, counters=()):
     return StudioScan("", [])
 
 
+def age_days(task, day):
+    try:
+        published = datetime.strptime(task.get("completed_at") or "", TIME_FORMAT)
+    except ValueError:
+        return 0
+    return (day - published.astimezone(ZoneInfo("Asia/Shanghai")).date()).days
+
+
 def select_tasks(snapshot, payload, *, scheduled=False):
     history = defaultdict(list)
     eligible = {}
@@ -124,6 +134,8 @@ def select_tasks(snapshot, payload, *, scheduled=False):
             if not task["post_id"]:
                 eligible[task["id"]] = task
     if scheduled:
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        eligible = {i: t for i, t in eligible.items() if age_days(t, today) <= 7}
         if not eligible:
             return {}, history
         ids = list(eligible)

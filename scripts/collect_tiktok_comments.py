@@ -9,10 +9,12 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def request(path, body=None):
+def request(path, body=None, *, module="comments"):
     data = json.dumps(body).encode() if body is not None else None
-    req = Request("http://127.0.0.1:8888/api/comments" + path, data,
-                  {"Content-Type": "application/json"})
+    origin = "http://127.0.0.1:8888"
+    req = Request(f"{origin}/api/{module}" + path, data, {"Content-Type": "application/json"})
+    if module == "messages":
+        req.add_header("Origin", origin)
     with urlopen(req, timeout=500 if data else 30) as response:
         return json.load(response)
 
@@ -37,14 +39,17 @@ def save_log(path, run):
     tmp.replace(path)
 
 
-def claim_daily_run():
+def claim_daily_run(kind="comment", load=None, *, start=None):
     import fcntl
-    marker = log_directory().parent / "comment-schedule.last"
+    marker = log_directory().parent / f"{kind}-schedule.last"
     with marker.open("a+") as last:
         fcntl.flock(last, fcntl.LOCK_EX)
-        schedule = request("/schedule")
+        schedule = (load or request)("/schedule")
         if not schedule["due"]:
             return False
+        # An asynchronous collector may be refused while another task owns the windows.
+        if start is not None:
+            start()
         last.seek(0)
         last.truncate()
         last.write(schedule["date"])

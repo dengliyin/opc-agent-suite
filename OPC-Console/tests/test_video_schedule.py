@@ -70,3 +70,24 @@ class VideoScheduleTest(unittest.TestCase):
         run, = app.collection_logs("video")["collections"]
         self.assertEqual(run["error"], "超时")
         self.assertFalse(run["running"])
+
+    def test_only_due_videos_and_separate_inspection_growth(self):
+        base = dict(profile_id="a", collected_at="2026-12-23 03:00:00 +0800")
+        before = [dict(base, post_id="1", due=True, collect_tier="L1"),
+                  dict(base, post_id="2", due=True, collect_tier="L2"),
+                  dict(base, post_id="3", due=False, collect_tier="L3"),
+                  dict(base, profile_id="b", post_id="4", due=False, collect_tier="L4")]
+        stamp = "2026-12-24 03:00:00 +0800"
+        after = [dict(before[0], collected_at=stamp, play_delta=2, like_delta=0, comment_delta=0),
+                 dict(before[1], collected_at=stamp, collect_tier="L1", span_play=75, span_days=7), *before[2:]]
+        run = {"windows": []}
+        with patch.object(collector, "request", side_effect=[
+            {"videos": before}, {"profiles": [{"id": "a", "seq": 307}]},
+            dict(updated=2, total=2, warning=""), {"videos": after}
+        ]) as req:
+            self.assertEqual(collector.collect(run=run), 0)
+            self.assertEqual(req.call_args_list[2].args, ("video-stats/sync", "a", True))
+        self.assertEqual((run["total"], run["videos"], run["play_delta"], run["inspection_play"]), (1, 2, 2, 75))
+        with patch.object(collector, "request", return_value={"videos": before[2:]}) as req:
+            self.assertEqual(collector.collect(run={"windows": []}), 0)
+            req.assert_called_once_with("video-stats")

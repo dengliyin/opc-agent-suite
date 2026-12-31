@@ -174,7 +174,7 @@ services:
       args: {SERVICE_DIR: Finished-Video-Manager, INSTALL_PLAYWRIGHT: "1", SYSTEM_PACKAGES: ffmpeg}
     working_dir: /workspace/Finished-Video-Manager
     command: ["python", "-u", "-m", "finished_video_manager.web", "web", "--host", "0.0.0.0", "--port", "9996"]
-    environment: {<<: *common-environment, SERVICE_PORT: "9996", HEALTH_PATH: /health, OPC_HOST_VAULT_ROOT: "${OPC_VAULT_ROOT:?Set OPC_VAULT_ROOT in .env}"}
+    environment: {<<: *common-environment, SERVICE_PORT: "9996", OPC_DM_BATCH_LIMIT: "${OPC_DM_BATCH_LIMIT:-25}", HEALTH_PATH: /health, OPC_HOST_VAULT_ROOT: "${OPC_VAULT_ROOT:?Set OPC_VAULT_ROOT in .env}"}
     ports: ["${OPC_DOCKER_BIND:-127.0.0.1}:9996:9996"]
     volumes:
       - "${OPC_VAULT_ROOT:?Set OPC_VAULT_ROOT in .env}:/vault"

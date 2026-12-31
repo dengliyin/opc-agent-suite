@@ -16,7 +16,7 @@ USER = "/tiktokstudio/api/web/user"
 FEED = "/tiktokstudio/api/web/commentsV2"
 
 
-def parse_page(data):
+def parse_page(data, *, media=None):
     rows = data.get("comments")
     more = data.get("hasMore")
     if data.get("statusCode") or not isinstance(rows, list) or not isinstance(more, bool):
@@ -26,6 +26,9 @@ def parse_page(data):
         cid = str(row.get("commentId") or "")
         if not cid or not row.get("createTime"):
             raise ValueError("评论缺少编号或时间，未覆盖历史记录")
+        if media is not None and (row.get("imageList") or row.get("commentPostItemIds")
+                                  or row.get("image_list") or row.get("comment_post_item_ids")):
+            media.add(cid)
         user = row.get("user") or {}
         comments[cid] = (
             user.get("uniqueId") or user.get("nickname") or "",
@@ -49,7 +52,7 @@ UNREPLIED = re.compile(
     r"^(Not replied|Belum dibalas|Belum dijawab|Belum membalas|未回复|未回覆|Hindi pa nasasagot|Hindi nasagot)$", re.I)
 
 
-def read_studio(page, *, unreplied=False):
+def read_studio(page, *, unreplied=False, media=None):
     responses = []
 
     def receive(response):
@@ -76,7 +79,7 @@ def read_studio(page, *, unreplied=False):
                 info = data.get("userBaseInfo", {}).get("UserProfile", {}).get("UserBase", {})
                 handle = info.get("UniqId") or handle
             else:
-                rows, more = parse_page(data)
+                rows, more = parse_page(data, media=media)
                 comments.update(rows)
                 deadline = time.monotonic() + 15
         if unreplied and owner and handle and more is not None:
@@ -106,14 +109,21 @@ def read_studio(page, *, unreplied=False):
         page.wait_for_timeout(350)
 
 
+def close_collection_page(page):
+    page.close()
+    if not page.is_closed():
+        raise ValueError("未确认采集标签页关闭，已保留比特窗口")
+
+
 def collect(browser):
     if len(browser.contexts) != 1:
         raise ValueError("无法确定该窗口的浏览器会话")
     page = browser.contexts[0].new_page()
     try:
-        return read_studio(page)
+        media = set()
+        return (*read_studio(page, media=media), media)
     finally:
-        page.close()
+        close_collection_page(page)
 
 
 def database(path: Path):
@@ -140,16 +150,49 @@ def database(path: Path):
     return db
 
 
-def save(path, profile, owner, handle, comments, complete):
+EMOJI_IGNORE = "纯表情评论，已在本地忽略"
+NON_TEXT_IGNORE = "非文字评论，已在本地忽略"
+TIKTOK_EMOJI = re.compile(
+    r"\[(?:Senyum|Merayu|Terkejut|Hati merah|Air mata kegembiraan|Menyentuh hati|smile|happy|cry|loveface)\]", re.I)
+
+
+def emoji_only(body):
+    # The standalone review script imports review_key without the manager's dependencies.
+    import emoji
+
+    text = "".join(TIKTOK_EMOJI.sub("😊", body).split()).strip("\ufe0e\ufe0f")
+    return bool(text) and emoji.purely_emoji(text)
+
+
+def apply_auto_ignore(db, owner, cid, body, *, new, media):
+    if not body.strip():
+        detail = NON_TEXT_IGNORE
+    elif not media and emoji_only(body):
+        detail = EMOJI_IGNORE
+    else:
+        if not new:
+            db.execute("""DELETE FROM comment_actions WHERE owner=? AND cid=?
+                          AND state='ignored' AND detail IN (?,?)""",
+                       (owner, cid, EMOJI_IGNORE, NON_TEXT_IGNORE))
+        return
+    if new:
+        db.execute("""INSERT OR IGNORE INTO comment_actions VALUES
+                      (?,?,'ignore','','ignored',?,?)""", (owner, cid, detail, int(time.time())))
+
+
+def save(path, profile, owner, handle, comments, complete, media=()):
     with closing(database(path)) as db, db:
         db.execute("INSERT OR REPLACE INTO accounts VALUES (?,?,?,?,?,?,?)",
                    (owner, handle, profile["id"], profile.get("seq"), profile["name"],
                     int(time.time()), complete))
-        before = db.execute("SELECT count(*) FROM comments WHERE owner=?", (owner,)).fetchone()[0]
+        before = dict(db.execute("SELECT cid,body FROM comments WHERE owner=?", (owner,)))
         db.executemany("INSERT OR REPLACE INTO comments VALUES (?,?,?,?,?,?,?)",
                        ((owner, cid, *row) for cid, row in comments.items()))
+        for cid, row in comments.items():
+            if cid not in before or row[1] != before[cid] or cid in media:
+                apply_auto_ignore(db, owner, cid, row[1], new=cid not in before, media=cid in media)
         total = db.execute("SELECT count(*) FROM comments WHERE owner=?", (owner,)).fetchone()[0]
-    return {"handle": handle, "received": len(comments), "added": total - before, "complete": complete}
+    return {"handle": handle, "received": len(comments), "added": total - len(before), "complete": complete}
 
 
 def review_key(row):
@@ -157,20 +200,33 @@ def review_key(row):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def history(path):
+def read_suggestions(path):
+    reviews = path.with_name("comment_suggestions.json")
+    if not reviews.exists():
+        return {}
+    saved = json.loads(reviews.read_text(encoding="utf-8"))
+    if not isinstance(saved, dict) or not all(isinstance(s, dict) for s in saved.values()):
+        raise ValueError("本地建议文件格式异常")
+    return saved
+
+
+def history(path, *, suggestions=None):
+    from . import history_store
+
     with closing(database(path)) as db:
         accounts = db.execute("SELECT * FROM accounts ORDER BY synced_at DESC").fetchall()
         rows = db.execute("SELECT * FROM comments ORDER BY created_at DESC, cid DESC").fetchall()
         actions = {(r["owner"], r["cid"]): dict(r) for r in db.execute("SELECT * FROM comment_actions")}
     result = {"accounts": [dict(a) for a in accounts], "comments": [dict(r) for r in rows]}
+    history_store.attach(path, result["comments"])
+    if suggestions is None:
+        try:
+            suggestions = read_suggestions(path)
+        except (OSError, ValueError):
+            suggestions = {}
+            result["review_error"] = "本地建议文件读取失败，原评论仍可查看"
     for row in result["comments"]:
         row["execution"] = actions.get((row["owner"], row["cid"]))
-    reviews = path.with_name("comment_suggestions.json")
-    if reviews.exists():
-        try:
-            suggestions = json.loads(reviews.read_text(encoding="utf-8"))
-            for row in result["comments"]:
-                row["suggestion"] = suggestions.get(review_key(row))
-        except (OSError, ValueError, AttributeError):
-            result["review_error"] = "本地建议文件读取失败，原评论仍可查看"
+        row["suggestion"] = suggestions.get(review_key(row))
+        row["revision"] = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
     return result

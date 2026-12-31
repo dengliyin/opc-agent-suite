@@ -10,7 +10,7 @@ from finished_video_manager import comment_execution as ce, comments
 
 
 REPLY = "Makasih sudah mampir, Kak! 👍"
-ROW = ("pitajengyuni", "👍👍👍", "video", 123, 0)
+ROW = ("pitajengyuni", "Bagus 👍👍👍", "video", 123, 0)
 
 
 class CommentExecutionTest(unittest.TestCase):
@@ -125,7 +125,7 @@ class CommentExecutionTest(unittest.TestCase):
           <div data-tt="components_MessageCell_Container">
             <a data-tt="components_MessageCell_a" href="/@pitajengyuni">pitajengyuni</a>
             <div data-tt="components_MessageCell_FlexRow_3">
-              <span data-tt="components_MessageCell_TruncateText">👍👍👍</span>
+              <span data-tt="components_MessageCell_TruncateText">Bagus 👍👍👍</span>
             </div>
             <span onclick="editor.hidden=false">Jawab</span>
             <span onclick="modal.showModal()">Hapus</span>

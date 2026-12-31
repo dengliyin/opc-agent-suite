@@ -27,7 +27,9 @@ class ScheduleTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         config = Path(folder.name)
-        for mock in (patch.object(app, "ENV_FILE", config / ".env"),
+        (config / "SKILL.md").write_text("Sample review rules")
+        for mock in (patch.object(daily, "SKILL", config),
+                     patch.object(app, "ENV_FILE", config / ".env"),
                      patch.object(collector, "log_directory", return_value=config / "comment-collections"),
                      patch.object(collector, "request", side_effect=lambda path: app.comment_schedule())):
             mock.start()
@@ -74,7 +76,59 @@ class ScheduleTest(unittest.TestCase):
             result = Path(kwargs["cwd"]) / "result.json"
             result.write_text(json.dumps({"items": [row]}))
             return type("Result", (), {"returncode": 0})
-        with patch.object(daily, "skill", side_effect=[json.dumps(row), "product", "saved", ""]) as skill, \
+        with patch.object(daily, "skill", side_effect=[json.dumps(row), "product", json.dumps(row), "saved", ""]) as skill, \
                 patch.object(daily.subprocess, "run", side_effect=generate):
             self.assertEqual(daily.review_pending(), 1)
-            self.assertEqual(skill.call_args_list[2].args, ("save", "--pending"))
+            self.assertEqual(skill.call_args_list[3].args, ("save", "--pending"))
+
+    def test_reply_suggestions_require_an_active_product_for_this_account(self):
+        cases = [("SIMC03", "reply"), ("SIMC04", "reply"), ("SIMC01", "reply"),
+                 ("", "reply"), ("SIMC04", "reply"), ("SIMC01", "delete"), ("", "review")]
+        rows = [dict(ref=str(i), products=["SIMC01", "SIMC03", "SIMC04"]) for i in range(len(cases))]
+        rows[4].update(products=["SIMC01"], previous_reply="old")
+        items = [dict(ref=str(i), product=p, action=a, translation="原文", reason="理由",
+                      reply="Hi" if a == "reply" else "", reply_zh="你好" if a == "reply" else "")
+                 for i, (p, a) in enumerate(cases)]
+        with patch.object(daily, "skill", return_value=""), \
+                patch.object(daily, "codex_items", return_value=items[::-1]):
+            result = {item["ref"]: item for item in daily.generate(rows)}
+        for i in (0, 1, 5, 6):
+            self.assertEqual(result[str(i)]["action"], cases[i][1])
+        for i in (2, 3, 4):
+            row = result[str(i)]
+            self.assertEqual((row["action"], row["reply"], row["reply_zh"]), ("review", "", ""))
+            self.assertEqual(row["translation"], "原文")
+
+    def test_scheduled_save_excludes_comments_already_handled_on_the_page(self):
+        first, second = {"ref": "a"}, {"ref": "b"}
+        rows = "\n".join(map(json.dumps, (first, second)))
+        with patch.object(daily, "skill", side_effect=[rows, json.dumps(second), "saved", ""]) as skill, \
+                patch.object(daily, "generate", return_value=[first, second]):
+            self.assertEqual(daily.review_pending(), 1)
+            self.assertEqual(json.loads(skill.call_args_list[2].kwargs["data"]), [second])
+
+    def test_manual_generation_only_reviews_explicit_requests_without_collection(self):
+        row = {"ref": "a", "products": [], "previous_reply": "Hello!"}
+        result = type("Result", (), {"stdout": '{"saved":1,"failed":0}'})
+        with patch.object(daily, "request", side_effect=[{"rows": []}, {"rows": [row]}]) as api, \
+                patch.object(daily, "codex_items", return_value=[{"ref": "a"}]) as generate, \
+                patch.object(daily.subprocess, "run", return_value=result) as save:
+            self.assertEqual(daily.review_requested(), 0)
+            generate.assert_not_called()
+            save.assert_not_called()
+            self.assertEqual(daily.review_requested(), 0)
+            api.assert_called_with("/pending")
+            self.assertIn("Hello!", generate.call_args.args[0])
+            self.assertTrue(generate.call_args.kwargs["disable_shell"])
+            self.assertEqual(json.loads(save.call_args.kwargs["input"]), [{"ref": "a"}])
+            self.assertEqual(save.call_args.args[0][-1], "finished_video_manager.comment_drafts")
+
+    def test_wrong_references_and_model_errors_only_fail_requested_rows(self):
+        row = {"ref": "a", "products": []}
+        result = type("Result", (), {"stdout": '{"saved":0,"failed":1}'})
+        with patch.object(daily, "request", return_value={"rows": [row]}), \
+                patch.object(daily, "codex_items", side_effect=[[{"ref": "b"}], RuntimeError()]), \
+                patch.object(daily.subprocess, "run", return_value=result) as save:
+            for _ in range(2):
+                self.assertEqual(daily.review_requested(), 1)
+                self.assertEqual(json.loads(save.call_args.kwargs["input"]), [{"ref": "a"}])
